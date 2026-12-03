@@ -507,7 +507,7 @@ Segment Head 字段的用途：
 - `allocated_page_count` 统计已经交给 Extent Map 的逻辑页，`retired_page_count` 统计永久退休、不能重新格式化的逻辑页。
 - `route_epoch` 是该分区 Segment 的路由代次。在线改变 Preferred Instance 时递增，旧请求带着旧代次结束，新请求读取新的 Catalog 路由。
 - `default_slot_size`、`default_slots_per_page` 和 `fixed_itl_capacity` 只用于槽宽固定的 Vertex Segment，并复制到每张 Vertex Page。Edge Segment 的槽宽按页面 Layout 决定，这三个字段写 0。
-- `free_layout_directory` 是空闲页目录索引页的逻辑页号。Edge Segment 用它按 Layout 和空闲槽比例分桶。Adjacency Directory Segment 用它按剩余字节把共享目录页分四桶。Vertex Segment 和 Adjacency Data Segment 写 0。
+- `free_layout_directory` 是空闲页目录索引页的逻辑页号。Edge Segment 用它按 Layout 和空闲槽比例分桶。Adjacency Directory Segment 用它按剩余字节把共享目录页分四桶。Vertex Segment 第一期写 0，第二期用它记录高水位以下仍有空槽的页，见第 8.2 节。Adjacency Data Segment 写 0。
 - `flags` 在 V1 没有已分配的位，必须写 0；读到非 0 视为损坏。
 
 `graph_mapping_page_ref_t.flags` 和 Extent Map Header 的 `flags` 同样在 V1 必须为 0。引用是否有效由 `ref_epoch`、`page_generation` 和 Entry 的 `PRESENT/RETIRED` 判断。
@@ -883,7 +883,7 @@ Descriptor描述整个方向的邻接集合，不描述单条边，因此不保�
 | `SUPERNODE_SHARDED` | Shard Directory对象 |
 | `MIGRATING` | 包含old/new root和switch SCN的Migration对象 |
 
-`edge_count_hint` 只在 `DIRECT` 下是精确值。`PACKED_DIRECTORY` 的精确值是共页对象里的 `total_edge_count`。能在原共页完成的插入不回写顶点槽；换到另一张共页时只更新 Locator，不回写 hint。该方向回到 `NO_ADJACENCY` 时 hint 写 0。`EXTERNAL/SUPERNODE/MIGRATING` 下它是优化器统计提示，`UINT32_MAX` 表示饱和。执行器只能用提示估算成本，不能用提示值 0 判定没有边。`EXTERNAL` 的精确 64-bit 计数在 Directory Entry，分片的精确计数在 Shard Entry。
+`edge_count_hint` 只在 `DIRECT` 下是精确值。`PACKED_DIRECTORY` 的精确值是共页对象里的 `total_edge_count`。能在原共页完成的插入不回写顶点槽；换到另一张共页时只更新 Locator，不回写 hint。该方向回到 `NO_ADJACENCY` 时 hint 写 0。`EXTERNAL/SUPERNODE/MIGRATING` 下它是优化器统计提示，`UINT32_MAX` 表示饱和。执行器只能用提示估算成本，不能用提示值 0 判定没有边。Directory Entry 和 Shard Entry 的 `edge_count` 也是这种提示。热路径不为了加减它们去闩目录页。邻接数据页拆页、分片结构切换和后台汇总时才刷新。提示为 0 不能跳过这一片。
 
 三个Vertex Slot档位具有明确物理偏移：
 
@@ -1007,6 +1007,16 @@ page_id      = graph_page_resolve(VERTEX, logical_page)
 ```
 
 `slots_per_page` 由页面大小、页头、ITL 和图级槽宽计算，并写入 Graph Catalog、Segment Header 与 Page Header。Vertex Inline预算创建图后不可在线修改，因为改变槽宽会改变所有 `local_sequence` 对应的逻辑页和槽号；需要更大预算时必须重建图或执行未来提供的整图重写流程。
+
+顶点段的 `next_logical_page_no` 是逻辑页高水位，已经格式化的页是 `[0, next_logical_page_no)`。序号不另存计数器：
+
+```text
+local_sequence = logical_page_no * slots_per_page + slot_id
+```
+
+第一期只在高水位末页上分配。末页仍有可分配槽时，沿用该页的 `free_hint` 和位图；末页没有可分配槽时，格式化 `next_logical_page_no` 指向的新页，然后把高水位加一。下一个序号放不进 32 位就拒绝分配。第一期不扫描高水位以下的页，因此那些页上已经清掉的槽先留着。
+
+高水位以下的回收协议写在这里，实现放到第二期。安全回收把某个槽的位图清 0 之后，如果该页低于高水位，并且出现了可分配槽，就把这个逻辑页号记入顶点段的回收集合。之后的分配先取回收集合里的页，取不到才推进高水位。退休槽占住的页不进入回收集合。复用的仍是原来的 `local_sequence`，VID 不因为回收而改变。第一期 `free_layout_directory` 保持 0，不建这个集合。第二期再用现有的 `PAGE_TYPE_GRAPH_FREE_DIR` 保存这些页号，键是 `schema_layout_id = 0`、图级 `slot_size`、桶号 0。
 
 ### 8.3 可选 Inline Edge
 
@@ -1226,7 +1236,7 @@ slot_address = slot_area + slot_id * slot_size
 
 ### 9.1 空闲边页目录
 
-`free_layout_directory` 是第一张 `PAGE_TYPE_GRAPH_FREE_DIR` 索引页的逻辑页号。Edge Segment 和 Adjacency Directory Segment 使用它。Vertex Segment 和 Adjacency Data Segment 写 0。空闲页号不写进 Edge Page Header，避免为了空闲链改变 32B 边页头。
+`free_layout_directory` 是第一张 `PAGE_TYPE_GRAPH_FREE_DIR` 索引页的逻辑页号。Edge Segment 和 Adjacency Directory Segment 使用它。Vertex Segment 第一期写 0，第二期的回收集合也用这种页，见第 8.2 节。Adjacency Data Segment 写 0。空闲页号不写进 Edge Page Header，避免为了空闲链改变 32B 边页头。
 
 目录有两种角色，页头相同：
 
@@ -1381,7 +1391,7 @@ bits 3–6          必须为 0
 
 升降序放在目录项 `flags` 的 bit 0：0 是升序，1 是降序。`sort_key_id == 0x00` 时这一位必须为 0。`flags` 的其余位在 V1 必须为 0。项的分配和删除状态仍放在 Side Slot 中。`flags` bit 0 必须等于该方向的 `sort_desc`。
 
-排序属性必须出现在这一边的 Inline 投影里，第一期每一边只有一个排序键。状态 `00` 的 NULL 在升序时排在所有值之后，降序时排在所有值之前。状态 `01` 按 Inline 值比较。状态 `10` 的 Inline 字节不参与比较，插入时按规范原值决定位置。
+排序属性必须出现在这一边的 Inline 投影里，第一期每一边只有一个排序键。状态 `00` 的 NULL 在升序时排在所有值之后，降序时排在所有值之前。状态 `01` 按该投影的编码类型做数值比较：有符号整数按有符号比较，无符号整数按无符号比较，浮点按 SQL 的比较规则。不能按字节序比较，否则有符号时间的负数会排到正数后面。状态 `10` 的 Inline 字节不参与比较，插入和改位置时按规范原值决定位置。
 
 Directory和Adjacency Data都采用带generation和ITL的8B Side Slot：
 
@@ -1667,6 +1677,8 @@ IN INLINE 中存在：更新目标顶点入邻接项
 
 若属性只配置在 OUT 或 IN，或者 Inline 值由任意表达式派生、使用 `HASH32_VERIFY`、或配置 `OVERFLOW=WARNING`，其规范原值必须存放在 `25`。只有可逆、无损且使用 `OVERFLOW=REJECT` 的直接属性转换，才允许由 `21` 单独承担规范值。
 
+被更新的属性是某一边的排序键时，EID 不变。新位置仍在同一张邻接页，就只调整该页的顺序数组。新位置落到另一页，同一事务在目标页插入这条邻接项，并把原槽标为删除。
+
 ### 11.3 页面过滤
 
 `15 Adjacency Data Page` 的页面布局为：
@@ -1710,21 +1722,34 @@ typedef struct st_graph_adj_data_page_header {
 } graph_adj_data_page_header_t;      /* 56B */
 ```
 
-`free_begin` 是下一个Entry Payload的写入位置，`free_end` 是反向增长的Side Slot数组起点；可用空间为 `free_end - free_begin`。页面整理可以移动Payload并更新Side Slot中的 `entry_offset`，但不能改变稳定Slot编号和generation。读取时必须满足：
+`free_begin` 是下一个 Entry Payload 的写入位置。没有排序键时，`free_end` 是反向增长的 Side Slot 数组起点，可用空间为 `free_end - free_begin`。有排序键时，`free_end` 指向顺序数组，紧挨在 Side Slot 的低地址一侧：
+
+```text
+order_bytes = live_count * 2
+ordered_slot[i] 为 uint16 槽号
+Side Slot 数组起点 = align8(free_end + order_bytes)
+```
+
+顺序数组的长度等于 `live_count`。查询按 `ordered_slot[0 .. live_count)` 扫描，不按槽号扫描。插入先沿页链找到键应该落入的页，再在该页的顺序数组里二分，只挪动这个数组，邻接项本体仍写在 `free_begin` 之后。删除把槽标成删除，并从当前数组拿掉；旧数组、旧 `free_end` 和旧 `live_count` 写入 Undo。没有排序键的页不建这个数组。页面整理可以移动 Payload 并更新 Side Slot 中的 `entry_offset`，但不能改变稳定槽号和 generation。读取时必须满足：
 
 ```text
 header_end <= free_begin <= free_end
-free_end <= 固定ITL区域起点
+有排序键时 align8(free_end + live_count * 2) <= 固定ITL区域起点
+无排序键时 free_end <= 固定ITL区域起点
 itl_count <= itl_capacity
 ```
 
-`slot_count` 是 Side Slot 高水位，读取时逐个扫描，不能用 `live_count` 提前停止。`live_count` 是可落后的可见项估计。`shard_id` 从 0 开始，未分片页面的 `shard_id=0` 且 `shard_count=1`。`flags` 在 V1 必须为 0；页面身份由 `owner_vid`、`direction`、`edge_type_id` 和 `shard_id` 校验。
+页链按同一个排序键排列。`timestamp DESC` 时链头是最新的页，新的时间戳插进链头。这一页放不下新项时拆成两页：拆开后的两页各自按键有序，较新的一半留在链头，较旧的一半接在它的 `next_page` 上。两页保持原来的 `owner_vid`、方向、Edge Type、`shard_id` 和 `directory_version`。页集合因此变化时，按第 16.5 节释放数据页闩锁后重试。升序链则把最小键放在链头，新键落在范围覆盖它的那一页。
+
+按键顺序扫描时可以停。降序链上，某一页的第一条已经小于下界，这一页的其余项和后面的页都更旧，不再打开。升序链上，某一页的第一条已经大于上界，就停止。状态 `10` 的项在比较前先取规范原值，不能因为它的 Inline 字节无效而把它排错或跳过。
+
+`slot_count` 是 Side Slot 高水位。恢复和校验仍逐个检查这些槽，不能用 `live_count` 代替槽高水位。`live_count` 是这一页当前版本的项数。有排序键时它等于顺序数组的长度。插入和删除在同一事务里加减它，Undo 恢复旧值。它只描述这一页，不代替目录或分片上的提示计数。`shard_id` 从 0 开始，未分片页面的 `shard_id=0` 且 `shard_count=1`。`flags` 在 V1 必须为 0；页面身份由 `owner_vid`、`direction`、`edge_type_id` 和 `shard_id` 校验。
 
 `next_page` 形成同一个 `(owner_vid, direction, edge_type_id, shard_id)` 的页面链。每次进入页面必须校验这些字段、Schema Layout 和 Page Generation。从独占目录链进入的页，`directory_version` 必须等于本次选中的根页上的版本。`DIRECT` 页和共页的 `directory_version` 为 0，不做这个比较。
 
 Phase 1查询扫描页内可见Adjacency Entry及其Inline状态，不能依赖页面级范围或集合摘要跳页。Zone Map、Bloom Filter和 `invalid_projection_mask` 只有在基准测试证明收益后，才作为 `adj_data_format_version=2` 的追加字段引入；V2必须增加 `header_bytes` 并注册精确长度。已有V1页面通过后台整页重写升级，不能在原Header中原地扩展。启用V2前仍受集群兼容矩阵和全节点写入门禁约束。
 
-Directory计数和Data Page的 `live_count` 是保守摘要，不决定MVCC可见性。计数落后只能导致额外扫描，不能排除可能可见的数据；恢复时可以根据可见Entry重新计算。每个Vertex、Canonical Edge、Directory Object和External Adjacency Entry分别通过所在页面的Side Slot或Meta引用PCR ITL；Packed List整体使用一个Object Slot。创建一条边时这些记录可以使用不同页内ITL编号，但必须属于同一个数据库事务。
+Directory Entry 和 Shard Entry 的 `edge_count` 是保守提示，不决定 MVCC 可见性。提示偏小或为 0 都不能跳过可能可见的数据；恢复时可以根据可见 Entry 重新计算。数据页的 `live_count` 随该页的插入和删除在同一事务里更新。每个Vertex、Canonical Edge、Directory Object和External Adjacency Entry分别通过所在页面的Side Slot或Meta引用PCR ITL；Packed List整体使用一个Object Slot。创建一条边时这些记录可以使用不同页内ITL编号，但必须属于同一个数据库事务。
 
 ### 11.4 时间 Inline 类型
 
@@ -1856,7 +1881,7 @@ offset 15  未使用，写 0
 
 点击边的 16B EDGE INLINE 则是 timestamp 8B、weight 4B、status 2B、device_type 2B，从 offset 0 连续排放。
 
-`schema_layout_id` 指向一份不可变的布局记录，列在 `SYS_GRAPH_SCHEMA_LAYOUT` 和 `SYS_GRAPH_INLINE_PROJ`。顶点类型和边类型各自递增自己的编号。一份边布局同时描述 EDGE、OUT、IN 三类投影，并分别保存 OUT 和 IN 的排序键；一份顶点布局只描述顶点投影，四个排序列写 0。记录创建后不修改表达式、目标类型、Base、单位、溢出策略、编码宽度、Hash 版本和排序键。变更布局或排序时分配新的 `schema_layout_id`。
+`schema_layout_id` 指向一份不可变的布局记录，列在 `SYS_GRAPH_SCHEMA_LAYOUT` 和 `SYS_GRAPH_INLINE_PROJ`。编号在图内统一从 1 递增，0 非法。顶点布局和边布局共用这一把计数器，DDL 在 Catalog 锁下取当前最大值加 1。一份边布局同时描述 EDGE、OUT、IN 三类投影，并分别保存 OUT 和 IN 的排序键；一份顶点布局只描述顶点投影，四个排序列写 0。记录创建后不修改表达式、目标类型、Base、单位、溢出策略、编码宽度、Hash 版本和排序键。变更布局或排序时分配新的 `schema_layout_id`。
 
 ## 12. Inline Edge 的取舍
 
@@ -2132,7 +2157,7 @@ candidate VID → 26/05 → 07 热属性 → 必要时 08/24
 1. Segment Head 和 Extent Map 只在分配或格式化逻辑页时持有。持有它们时不得等待数据页 Latch。中途发现需要新页，就释放已经持有的数据页 Latch，完成分配和格式化，再重新按顺序获取。
 2. 顶点页、规范边页、邻接页和目录页按物理 `page_id`（file，page）升序获取 X Latch。远程页的 DRC X Owner 也按这个顺序申请，后一页必须等前一页授予之后再申请。A→B 与 B→A 因此不会交叉等待。同一页内按 `slot_id` 或 `object_slot` 升序修改。空闲目录页不放进这组锁里；它的弹出和归还按第 9.1 节单独进行，归还时只和被弹出的那一张页按 `page_id` 排序。
 3. 属性堆表和 PCR B-tree 使用它们原有的加锁顺序。先插入属性行并释放堆页和索引页，得到 `rowid_t`，再执行第 2 步把 RowID 写入图槽。图页 Latch 不和堆页、索引页交叉持有。
-4. 第一次发布、换到另一张共页、该方向删光后回到 `NO_ADJACENCY`，或改变 Mode 时，该顶点页加入第 2 步。能在原共页完成的插入只修改共页对象、规范边槽和空闲目录，不回写两端顶点槽。`DIRECT` 的精确计数在顶点槽，因此插入要锁住该方向的主人顶点页。`EXTERNAL` 和 `SUPERNODE_SHARDED` 的热路径不修改顶点槽；64-bit 精确计数写在 Directory Entry 或 Shard Entry 中。
+4. 第一次发布、换到另一张共页、该方向删光后回到 `NO_ADJACENCY`，或改变 Mode 时，该顶点页加入第 2 步。能在原共页完成的插入只修改共页对象、规范边槽和空闲目录，不回写两端顶点槽。`DIRECT` 的精确计数在顶点槽，因此插入要锁住该方向的主人顶点页。`EXTERNAL` 和 `SUPERNODE_SHARDED` 的热路径不修改顶点槽，也不修改 Directory Entry 或 Shard Entry 的 `edge_count`。插入和删除只加减已经要闩住的那张邻接数据页的 `live_count`。
 5. 分裂导致页集合变化时，释放全部数据页 Latch，把新页加入集合后重试。重试继续使用已经分配的 EID，不能再分配一条边。
 
 第一次创建邻接、共页换页，以及 `PACKED` 删光后回到 `NO_ADJACENCY`，都在 Vertex Slot 的 PCR ITL 下原子更新 Mode Nibble 和 Descriptor Root。换页不改变 Mode，也不写 Migration 对象。发生 `PACKED→EXTERNAL→SHARDED` 转换时，先完整构造新 Root，再按同样方式发布。`DIRECT` 若已经存在，离开它时同样先写 Migration 对象。旧查询通过 CR Vertex Slot 读取旧 Root；只有旧快照结束后才回收旧对象。Mode 和 Root 不能分两次无版本写入。
@@ -2148,7 +2173,7 @@ Canonical Edge Slot
 必要的Directory计数
 ```
 
-Directory计数可以延迟修正为保守值，但三个可见记录必须原子删除。该方向是 `PACKED_DIRECTORY` 且删完后已经没有可见边时，同一事务还要删除共页对象槽，并把顶点这个方向设为 `NO_ADJACENCY`。`EXTERNAL` 和 `SUPERNODE_SHARDED` 只把对应计数降为 0，第一期不退回共页。只有早于删除SCN的查询全部结束后，Adjacency Object Slot和Canonical Edge Slot才允许递增generation并复用。
+Directory Entry 和 Shard Entry 的计数可以延迟修正，修正后的值只能偏大，不能用来判断没有边。三个可见记录必须原子删除。该方向是 `PACKED_DIRECTORY` 且删完后已经没有可见边时，同一事务还要删除共页对象槽，并把顶点这个方向设为 `NO_ADJACENCY`。`EXTERNAL` 和 `SUPERNODE_SHARDED` 只把对应计数降为 0，第一期不退回共页。只有早于删除SCN的查询全部结束后，Adjacency Object Slot和Canonical Edge Slot才允许递增generation并复用。
 
 第一期普通 `DELETE vertex` 采用 `RESTRICT`：只要任一方向存在可见边就拒绝。`DETACH DELETE` 同步删除所有入边、出边和Canonical Edge后再删除Vertex；不提供可能留下悬空 `neighbor_vid` 的异步清理。Vertex Slot只有在全部邻接清理且旧快照结束后才能复用。
 
@@ -2317,7 +2342,7 @@ STORAGE (
 );
 ```
 
-第一期 DDL 不接受 `ZONEMAP`，也不接受修改已有排序键的 `ALTER`。邻接页不保存 Zone Map，排序只决定该方向的 `sort_key_id`、`sort_desc` 和写入顺序。例子里 OUT 和 IN 的 `timestamp` 都是各自投影的序号 0，因此 `out_sort_ordinal` 和 `in_sort_ordinal` 都是 `0x80`，两个 `sort_desc` 都是 1。省略某一边的 `SORT BY` 时，那一边写 `0x00` 和 `sort_desc=0`。`SORT BY` 的属性必须属于这一边的 Inline 投影，每一边只能有一个键。`detail` 未列入 Inline 子句，进入 `25`，也不能作为排序键。例子中的EDGE INLINE编码值为16B，因此AUTO选择56B Canonical Edge Slot。显式配置支持 `COMPACT`、`INLINE_8`、`INLINE_16` 和 `INLINE_24`；编码宽度分别校验：EDGE INLINE不超过所选预算且投影不超过8个；OUT与IN各自不超过所选的8B或16B，其中2B `inline_property_state_bitmap` 计入方向预算。
+第一期 DDL 不接受 `ZONEMAP`，也不接受修改已有排序键的 `ALTER`。邻接页不保存 Zone Map，排序只决定该方向的 `sort_key_id`、`sort_desc` 和写入顺序。例子里 OUT 和 IN 的 `timestamp` 都是各自投影的序号 0，因此 `out_sort_ordinal` 和 `in_sort_ordinal` 都是 `0x80`，两个 `sort_desc` 都是 1。省略某一边的 `SORT BY` 时，那一边写 `0x00` 和 `sort_desc=0`。`SORT BY` 的属性必须属于这一边的 Inline 投影，每一边只能有一个键。`detail` 未列入 Inline 子句，进入 `25`，也不能作为排序键。例子中的 EDGE INLINE 编码值为 16B，因此 AUTO 选择 56B Canonical Edge Slot。OUT 的编码值是 10B，加上 2B 状态位图后选用 16B 负载，`entry_format` 为 `ENTRY_32`。IN 的编码值是 5B，加上 2B 状态位图后选用 8B 负载，`entry_format` 为 `ENTRY_24`。这三档分别写入 `edge_inline_bytes`、`out_inline_bytes` 和 `in_inline_bytes`。显式配置支持 `COMPACT`、`INLINE_8`、`INLINE_16` 和 `INLINE_24`；编码宽度分别校验：EDGE INLINE 不超过所选预算且投影不超过 8 个；OUT 与 IN 各自不超过所选的 8B 或 16B，其中 2B `inline_property_state_bitmap` 计入方向预算。`entry_format` 由方向负载宽度决定：0B 是 `ENTRY_16`，8B 是 `ENTRY_24`，16B 是 `ENTRY_32`。
 
 例子中的 OUT/IN `timestamp` 使用 `WARNING`，因此完整时间戳必须保留在规范 Edge Slot 或 `25`。超出2026 Base的 `INLINE_TIME32` 秒范围时，边写入仍成功，但邻接项对应状态设置为`10`，查询批量回读规范时间戳。默认策略仍是 `REJECT`。
 
@@ -2468,7 +2493,9 @@ Catalog 使用现有系统表机制。ID Map 和 Label 倒排是 PCR B-tree，�
 | 列 | 类型 | 说明 |
 |---|---|---|
 | `owner_kind`、`owner_type_id` | `UINT8`、`UINT32` | 顶点类型或边类型 |
-| `inline_value_bytes` | `UINT16` | 紧凑编码后的字节数 |
+| `edge_inline_bytes` | `UINT16` | 规范边的编码值宽度，0–24。顶点布局记顶点 Inline 值宽度 |
+| `out_inline_bytes` | `UINT8` | OUT 整段负载，含 2 字节状态位图，只能是 0、8 或 16。顶点布局写 0 |
+| `in_inline_bytes` | `UINT8` | IN 整段负载，规则与 OUT 相同。顶点布局写 0 |
 | `slot_size` | `UINT16` | 边布局为 40/48/56/64；顶点布局写图级槽宽 |
 | `hash_algo_version` | `UINT16` | 1 表示 `cm_hash_raw` |
 | `out_sort_ordinal`、`in_sort_ordinal`、`out_sort_desc`、`in_sort_desc` | `UINT8` | 从边类型复制；顶点布局四列都写 0 |
@@ -2683,6 +2710,7 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 - 多写路由和跨分区事务压测；
 - 事务快照与最终一致策略完善；
 - Schema 在线 Backfill；
+- 顶点段高水位以下的空槽回收：安全回收后把仍有可分配槽的旧页记入回收集合，分配时先取这些页；
 - 向量起点和边过滤；
 - 基于统计信息的移动计算选择。
 
@@ -2783,7 +2811,10 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 - 超级节点重分布按 EID 分批复制；切换事务补齐尾部并发布 `switch_scn`；一次扫描只用一个根的分片边界；每个分片保留自己的 `next_page` 链；
 - Directory/Adjacency Side Slot整理不改变object_slot和generation；
 - OUT Entry保存dst VID、IN Entry保存src VID，并按对方VID跨分区分桶；
-- Directory计数和 `live_count` 陈旧时只能增加扫描、不能漏结果；
+- 顶点段第一期只推进 `next_logical_page_no`，序号由逻辑页号和槽号算出；高水位以下的空槽回收留到第二期，复用原来的 `local_sequence`；
+- 有排序键的邻接数据页按 `ordered_slot` 扫描，比较使用编码类型的数值；更新排序键不改变 EID；降序链从链头读到整页越界后停止；
+- Directory Entry 和 Shard Entry 的 `edge_count` 是提示，热路径只更新数据页 `live_count`；提示为 0 不能跳过数据；
+- `schema_layout_id` 在图内从 1 统一编号；边布局分别记录 `edge_inline_bytes`、`out_inline_bytes` 和 `in_inline_bytes`；
 - Phase 1 Adjacency Data Header为56B，不包含Zone Map、Bloom或页面级失效掩码；V2摘要只能通过新Format Version和整页重写启用；
 - Property Row的 `owner_id` 和 `owner_generation` 必须等于槽；同一类型的新旧 `schema_layout_id` 各自解码，其他类型的布局视为损坏；
 - 多 Label 的 32 bit 复用：类型名自动占用常用序号，创建顶点时字内必须包含类型名，可见顶点不能是 0；`CREATE LABEL ... COMMON` 才申请序号，255 表示非常用；外部集合按 `label_id` 保存完整成员，指纹碰撞要逐成员比较；旧集合在顶点、Undo 和快照都不再引用前不删除；`common_ordinal` 不复用、`0x80000000` 拒绝；Label 的 `HIDDEN`/`DROPPED` 与顶点类型相同；
@@ -2841,6 +2872,10 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 | OUT 和 IN 共用一个 `sort_ordinal` | `out_sort_ordinal` 与 `in_sort_ordinal` 各自保存 | 两边的投影序号 0 可以是不同属性；目录项本来就按方向分行 |
 | 分区个数使用 `UINT16` | `virtual_partition_count` 和 `placement_partition_count` 使用 `UINT32` | 65536 可以入库；页上的 16 bit 分区号保持不变 |
 | 空闲边页只做一条栈，弹出后可能不再归还 | 按剩余空槽分四桶，弹出的页在仍有空槽时归还到对应桶 | 并发分配拿到不同页，半空页不会从目录中消失 |
+| 顶点段没有高水位以下的空槽回收 | 第一期只推进高水位；第二期把仍有空槽的旧页记入回收集合 | 序号由页号和槽号决定，回收不能改 VID；第一期不扫描全段 |
+| 独占邻接页按槽号扫描 | 有排序键时用 `ordered_slot` 数组，页链按键有序 | 槽号不能改，否则 Locator 失效；追加写在页尾对不上时间降序 |
+| 每次插入都更新目录上的精确计数 | 热路径只更新本数据页的 `live_count`，目录计数是提示 | 多个分片项在同一目录页时，精确计数会把插入重新串行化 |
+| 边布局只有一个 `inline_value_bytes`，类型各自编号 | 图内统一编号，并分开记录 EDGE、OUT、IN 三种宽度 | 点击边的规范槽、OUT 和 IN 不是同一档宽度 |
 
 ## 25. 总体确认清单
 
@@ -2852,7 +2887,7 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 4. 同一图的Vertex Slot固定；图创建时选择0B、8B或16B Inline预算，默认0B，对应48B、56B或64B Slot；第一期Inline Edge关闭，低度边放在多个顶点共用的 Packed 页上。共页放不下当前版本时换页，不改变 Mode；该方向没有可见边时回到无邻接。
 5. 每条边有唯一Canonical Edge Slot；Edge Page内槽宽固定，不同Layout可使用40B、48B、56B或64B。
 6. OUT/IN各使用相同的12B Descriptor但独立Mode；目录按Edge Type路由，并选择DIRECT、PACKED、EXTERNAL或SHARDED。
-7. 用户通过 EDGE、OUT、IN INLINE PROPERTIES 控制三处属性副本。OUT 和 IN 各自保存一个排序键。
+7. 用户通过 EDGE、OUT、IN INLINE PROPERTIES 控制三处属性副本。OUT 和 IN 各自保存一个排序键。有排序键的邻接数据页按槽号顺序数组扫描，比较使用编码类型的数值。布局编号在图内统一分配，并分别记录三类 Inline 宽度。
 8. 多 Label 复用 32 bit `label_set_id`：常用 Label 使用内联位图，其余组合使用按 `label_id` 保存完整成员的外部 Label Set。可见顶点包含类型名。顶点类型名自动占用常用序号；可选身份用 `CREATE LABEL`，只有它使用 `COMMON`。ID Namespace 保持不变。
 9. 超级节点按邻居哈希等方式分片。每个分片有自己的页链。重分布在 `switch_scn` 发布前把新边留在旧根，发布时补齐尾部。
 10. 第一期单写多读，多写通过分区亲和扩展。
