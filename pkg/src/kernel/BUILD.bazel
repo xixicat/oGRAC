@@ -26,6 +26,7 @@ cc_library (
         "buffer/knl_buffer_access.c",
         "buffer/knl_buffer_log.c",
         "buffer/knl_page.c",
+        "graph/knl_graph_id.c",
         "buffer/pcr_pool.c",
         "catalog/dc_dump.c",
         "catalog/dc_log.c",
@@ -304,6 +305,7 @@ cc_library (
         "table",
         "tablespace",
         "xact",
+        "graph",
    ]
 ]
 
