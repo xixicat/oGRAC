@@ -343,9 +343,9 @@ ID Map 复用现有 PCR B-tree，不新增页面类型。键是 `(graph_id, id_n
 |---|---|---|
 | External ID | 业务身份 | 稳定 |
 | VID/EID | 图内部身份和逻辑槽 | 分区键不变时稳定 |
-| `rowid_t` | 当前内部物理位置 | 可能因迁移改变 |
+| `rowid_t` | 当前内部物理位置 | 业务表的 RowID 可能因迁移改变；图属性行的 RowID 在行存活期间不变 |
 
-业务表记录通过稳定业务主键关联。物理 RowID 可以缓存，但访问时需要校验。
+业务表记录通过稳定业务主键关联。业务表的物理 RowID 可以缓存，但访问时需要校验。图槽里保存的属性行 RowID 按第 13 节的规则保持不变。
 
 ## 7. 编号化存储关系
 
@@ -437,7 +437,7 @@ slot_area_offset = align8(上述固定头、ITL和Bitmap区域)
 
 `itl_capacity`、`slot_area_offset`、`slot_size` 和 `slots_per_page` 在页面生命周期内不可改变。ITL耗尽时等待或复用已清理ITL，不能扩展固定ITL区域。
 
-格式化时的默认 ITL 容量按页面并发而不是按槽宽估计。顶点页和边页上会有不同事务同时修改不同槽，目录页通常只跟着一个顶点的结构变更，邻接数据页在超级节点上更热，映射页和空闲目录由分配路径串行：
+格式化时的默认 ITL 容量按页面并发而不是按槽宽估计。顶点页和边页上会有不同事务同时修改不同槽，目录页通常只跟着一个顶点的结构变更，邻接数据页在超级节点上更热，映射页由分配路径串行，空闲目录的弹出和归还不属于用户事务：
 
 | 页面 | 默认 `itl_capacity` | 8KB、默认槽宽下的槽数 |
 |---|---:|---:|
@@ -445,7 +445,7 @@ slot_area_offset = align8(上述固定头、ITL和Bitmap区域)
 | Edge Page | 8 | 40B 槽为 196；结果若超过 256 则截断为 256 |
 | Adjacency Directory | 独占目录页 4；共页 Packed 页 16 | 变长对象，不按固定槽计算 |
 | Adjacency Data | 16 | 变长对象 |
-| Free Directory | 2 | 索引项或页号栈 |
+| Free Directory | 0 | 索引项或页号栈；弹出和归还不用 ITL，见第 9.1 节 |
 | Extent Map、Segment Head | 2 | 无数据槽 |
 
 8KB 顶点页在 8 个 ITL 下，页头、24B 身份、24B 顶点头、192B ITL 和页尾先占用 280B，再留 Bitmap 并对齐，48B 槽得到 164 个。把 ITL 从 4 提到 8 只减少约 2 个槽，但同一页上的并发更新不必互相等待同一个 ITL。16KB 和 32KB 仍使用上表容量；边页即使算出超过 256 个槽，也保持 `slots_per_page <= 256`。
@@ -507,7 +507,7 @@ Segment Head 字段的用途：
 - `allocated_page_count` 统计已经交给 Extent Map 的逻辑页，`retired_page_count` 统计永久退休、不能重新格式化的逻辑页。
 - `route_epoch` 是该分区 Segment 的路由代次。在线改变 Preferred Instance 时递增，旧请求带着旧代次结束，新请求读取新的 Catalog 路由。
 - `default_slot_size`、`default_slots_per_page` 和 `fixed_itl_capacity` 只用于槽宽固定的 Vertex Segment，并复制到每张 Vertex Page。Edge Segment 的槽宽按页面 Layout 决定，这三个字段写 0。
-- `free_layout_directory` 是空闲页目录索引页的逻辑页号。Edge Segment 用它按 Layout 和空闲槽比例分桶。Adjacency Directory Segment 用它按剩余字节把共享目录页分四桶。Vertex Segment 第一期写 0，第二期用它记录高水位以下仍有空槽的页，见第 8.2 节。Adjacency Data Segment 写 0。
+- `free_layout_directory` 是空闲页目录索引页的逻辑页号。Edge Segment 用它按 Layout 和空闲槽比例分桶。Adjacency Directory Segment 用它把共享目录页按方向和剩余字节分成八桶。Vertex Segment 第一期写 0，第二期用它记录高水位以下仍有空槽的页，见第 8.2 节。Adjacency Data Segment 写 0。
 - `flags` 在 V1 没有已分配的位，必须写 0；读到非 0 视为损坏。
 
 `graph_mapping_page_ref_t.flags` 和 Extent Map Header 的 `flags` 同样在 V1 必须为 0。引用是否有效由 `ref_epoch`、`page_generation` 和 Entry 的 `PRESENT/RETIRED` 判断。
@@ -781,7 +781,26 @@ typedef struct st_graph_slot_location {
 | `RD_GRAPH_FREE_PUSH` / `RD_GRAPH_FREE_POP` | 压入或弹出空闲边页号 |
 | `RD_GRAPH_RECLAIM_SLOT` | 快照结束后清 Bitmap bit 并递减 `used_slots` |
 
-Undo 挂在该页 PCR ITL 上，保存被覆盖区域的前镜像，以及 Bitmap 字节和 `used_slots`、`free_hint`、`entry_count` 这些计数的旧值。回滚按 ITL 中的 Undo 指针恢复前镜像。CR 与 PCR Heap 相同：复制页面，对提交 SCN 晚于查询 SCN 的 ITL 应用 Undo。不把整页前镜像作为常规 Undo，只记录实际修改的字节范围。
+Undo 挂在该页 PCR ITL 上，内容分两类。
+
+只属于一个事务的字节保存前镜像。一个顶点槽、边槽、邻接项或目录对象被某个事务的 ITL 占住之后，别的事务不能改它。回滚时把这段字节写回，只记录实际修改的字节范围。
+
+一页上多个事务共用的内容不保存旧值。Undo 只记录做了什么操作，回滚时在当前页面上做相反的操作：
+
+| 共用内容 | Undo 记录 | 回滚的做法 |
+|---|---|---|
+| 分配位图、`used_slots` | 分配了槽 n | 清第 n 位，`used_slots` 减 1 |
+| `free_hint` | 不记录 | 清位后取它和 n 的较小值；原值是 `UINT16_MAX` 时取 n |
+| `live_count`、`live_object_count` | 加了 1 或减了 1 | 做相反的加减 |
+| `ordered_slot` 数组、`ordered_count` | 放入了槽 n，或挪动了槽 n | 放入的拿掉；挪动的先写回该项的字节，再按写回后的键重新二分定位 |
+| `slot_count`、`object_count` | 不记录 | 高水位不回退，空出来的 Side Slot 留给以后复用 |
+| `free_begin` | 不记录 | 被撤销的负载正好在末尾时收回，否则留作空洞，等页面整理 |
+
+写回旧值会抹掉别的事务。T1 分配槽 0，T2 分配同一个位图字节里的槽 1，T1 回滚时写回旧字节，槽 1 的分配位就丢了，这个槽会被再分配一次。顺序数组也一样，写回旧数组会让别的事务插入的项从数组里消失。
+
+空闲目录页不写用户事务的 Undo，规则见第 9.1 节。
+
+CR 与 PCR Heap 相同：复制页面，对提交 SCN 晚于查询 SCN 的 ITL 按上面两类规则应用 Undo。不把整页前镜像作为常规 Undo。
 
 ## 8. 顶点存储
 
@@ -879,9 +898,9 @@ Descriptor描述整个方向的邻接集合，不描述单条边，因此不保�
 | `NO_ADJACENCY` | 无效Locator |
 | `DIRECT` | 单一Edge Type的第一张Adjacency Data Page |
 | `PACKED_DIRECTORY` | 共页上的本顶点 Packed 对象 |
-| `EXTERNAL_DIRECTORY` | External Directory Root对象 |
-| `SUPERNODE_SHARDED` | Shard Directory对象 |
-| `MIGRATING` | 包含old/new root和switch SCN的Migration对象 |
+| `EXTERNAL_DIRECTORY` | 独占目录链的第一页，`object_slot = UINT16_MAX` |
+| `SUPERNODE_SHARDED` | 与 `EXTERNAL_DIRECTORY` 相同。区别只是该方向只有一种边，并且它的目录项指向分片数组 |
+| `MIGRATING` | 迁移对象。只在离开 `DIRECT` 时使用，第一期不产生 |
 
 `edge_count_hint` 只在 `DIRECT` 下是精确值。`PACKED_DIRECTORY` 的精确值是共页对象里的 `total_edge_count`。能在原共页完成的插入不回写顶点槽；换到另一张共页时只更新 Locator，不回写 hint。该方向回到 `NO_ADJACENCY` 时 hint 写 0。`EXTERNAL/SUPERNODE/MIGRATING` 下它是优化器统计提示，`UINT32_MAX` 表示饱和。执行器只能用提示估算成本，不能用提示值 0 判定没有边。Directory Entry 和 Shard Entry 的 `edge_count` 也是这种提示。热路径不为了加减它们去闩目录页。邻接数据页拆页、分片结构切换和后台汇总时才刷新。提示为 0 不能跳过这一片。
 
@@ -1253,9 +1272,9 @@ typedef struct st_graph_free_dir_header {
     uint16 entry_count;
     uint16 entry_capacity;
     uint32 next_logical_page_no;    /* UINT32_MAX 表示链尾 */
-    uint8  itl_count;
-    uint8  itl_capacity;            /* 默认 2 */
-    uint8  bucket_id;               /* STACK 页为 0–3；INDEX 页写 0 */
+    uint8  itl_count;               /* V1=0 */
+    uint8  itl_capacity;            /* V1=0 */
+    uint8  bucket_id;               /* STACK 页：边段 0–3，邻接目录段 0–7；INDEX 页写 0 */
     uint8  reserved_zero;
     uint32 reserved_zero2;
 } graph_free_dir_header_t;          /* 32B */
@@ -1267,7 +1286,7 @@ typedef struct st_graph_free_dir_header {
 typedef struct st_graph_free_dir_index_entry {
     uint16 schema_layout_id;
     uint16 slot_size;
-    uint8  bucket_id;               /* 0–3 */
+    uint8  bucket_id;               /* 边段 0–3，邻接目录段 0–7 */
     uint8  flags;                   /* V1=0 */
     uint16 reserved_zero;
     uint32 page_count;              /* 本桶页数，每页最多一项 */
@@ -1290,14 +1309,17 @@ allocatable * 4 <= slots_per_page * 3    桶 1
 
 弹出的是桶的栈顶，因此并发事务拿到不同的边页。归还时压回目标桶的栈顶，单写时会继续填满同一页。页被弹出后不留在错误的桶里；下一次从该桶取到它时，按当时的位图放回正确的桶。不在栈中间删除页号。
 
-分配和归还与使用该槽的数据修改属于同一事务：
+弹出和归还各是一个独立的原子日志操作，和堆表修改空闲页映射的做法相同：只写 Redo，不写用户事务的 Undo，也不占空闲目录页的 ITL。事务回滚不改目录页上的栈。栈顶是多个事务共用的，回滚时写回旧栈顶会丢掉别的事务压入的页号。
 
-1. 只持有空闲目录页，从最满的非空桶弹出一页，把边页标志从 `IN_FREE_DIRECTORY` 改成 `CHECKED_OUT`，写 `RD_GRAPH_FREE_POP`。然后释放目录页。
+1. 先读出最满的非空桶的栈顶页号，再按 `page_id` 顺序持有空闲目录页和这张边页；栈顶已经变了就重来。同一个原子操作弹出这一页，把边页标志从 `IN_FREE_DIRECTORY` 改成 `CHECKED_OUT`，并为本事务在这张边页上占一个 ITL，写 `RD_GRAPH_FREE_POP`。边页没有可用的 ITL 时把它留在栈顶，改试更空的下一个桶；所有桶都占不到，就格式化一张新页。然后释放这两张页。
 2. 按第 16.5 节的 `page_id` 顺序获取边页和其他数据页，在边页上分配槽。
-3. 释放数据页后，再按 `page_id` 顺序同时持有目录页和该边页，重读位图。仍有可分配槽就把页压入对应桶并改回 `IN_FREE_DIRECTORY`；没有可分配槽就清除两位标志。写 `RD_GRAPH_FREE_PUSH`。
-4. 安全回收使一页重新出现可分配槽时，只有标志两位都是 0 才压入目录。`CHECKED_OUT` 的页由弹出它的事务归还，回收事务不再压入。两位同时为 1 视为损坏。
+3. 释放数据页后，再按 `page_id` 顺序同时持有目录页和该边页，重读位图。仍有可分配槽就把页压入对应桶并改回 `IN_FREE_DIRECTORY`；没有可分配槽就清除两位标志。写 `RD_GRAPH_FREE_PUSH`。语句失败或事务回滚时，会话先归还手里还没归还的页。
+4. 安全回收或事务回滚使一页重新出现可分配槽时，只有标志两位都是 0 才压入目录。`CHECKED_OUT` 的页由弹出它的事务归还，别的事务不再压入。两位同时为 1 视为损坏。
+5. 实例崩溃会留下没有人归还的 `CHECKED_OUT` 页。第 1 步占的 ITL 用来认出它们：页是 `CHECKED_OUT`，而页上每个 ITL 的事务都已经结束，说明弹出它的事务没有归还就结束了。持有这张页 X 闩的写入、回滚或回收发现这种情况时，按当前位图把它归还。
 
-Undo 按相反方向恢复栈顶和这两位标志。归还前先释放已经持有的数据页，再只把空闲目录页和这一张数据页按 `page_id` 顺序重新取齐，避免一边持有顶点页或邻接页、一边等待目录页。Adjacency Directory Segment 复用同一页格式，键是 `schema_layout_id=0`、`slot_size=0`、`bucket_id` 0–3。四条链按第 10.3 节的剩余字节分桶，链上是共享目录页。边段的 `schema_layout_id` 从 1 起编，不会占用这四条键。
+回滚之后，一页可能留在和实际空槽数不符的桶里。这不算损坏，下一次从该桶取到它时按当时的位图放回正确的桶。归还前先释放已经持有的数据页，再只把空闲目录页和这一张数据页按 `page_id` 顺序重新取齐，避免一边持有顶点页或邻接页、一边等待目录页。
+
+Adjacency Directory Segment 复用同一页格式，键是 `schema_layout_id=0`、`slot_size=0` 和桶号。共享目录页不混方向，所以桶也按方向分开：OUT 页用桶号 0–3，IN 页用桶号 4–7，每个方向的四档按第 10.3 节的剩余字节划分。取页和归还都只在本方向的四条链里进行。边段的 `schema_layout_id` 从 1 起编，不会占用这八条键。
 
 规范边是属性事实来源。出邻接和入邻接中的属性是为遍历准备的副本。
 
@@ -1349,7 +1371,7 @@ Edge Type 数量随顶点变化。把完整目录放进固定槽会浪费低度�
 | `DIRECT` | 单一 Edge Type 的独占邻接数据页 | 描述符直接指向邻接数据页。自动切换不进入此模式 |
 | `PACKED_DIRECTORY` | 低度，一种或多种边 | 描述符指向共页上的本顶点对象 |
 | `EXTERNAL_DIRECTORY` | 对象超过共页预算 | 本顶点独占的目录页 |
-| `SUPERNODE_SHARDED` | 超高度数 | 目录指向分片目录 |
+| `SUPERNODE_SHARDED` | 只有一种边，且度数超过阈值 | 仍是本顶点独占的目录页，这种边的目录项指向分片数组 |
 
 外部目录项为 32B：
 
@@ -1389,7 +1411,7 @@ bits 3–6          必须为 0
 
 投影序号从 0 开始，并且只编号这一边的 Inline 投影。OUT 的序号 0 和 IN 的序号 0 可以是不同属性。`CLICKED` 两边都按各自的 `timestamp` 降序时，两边的字节都是 `0x80`。只给一边写 `SORT BY` 时，另一边是 `0x00`。字节 0 只表示这一边不排序，不能再表示“按第 0 号投影排序”。
 
-升降序放在目录项 `flags` 的 bit 0：0 是升序，1 是降序。`sort_key_id == 0x00` 时这一位必须为 0。`flags` 的其余位在 V1 必须为 0。项的分配和删除状态仍放在 Side Slot 中。`flags` bit 0 必须等于该方向的 `sort_desc`。
+升降序放在目录项 `flags` 的 bit 0：0 是升序，1 是降序。`sort_key_id == 0x00` 时这一位必须为 0。`flags` bit 0 必须等于该方向的 `sort_desc`。bit 1 是 `MIGRATING`：为 1 时 `root_locator` 指向迁移对象，这种边正在按第 14 节搬到新的分片组。`flags` 的其余位在 V1 必须为 0。项的分配和删除状态仍放在 Side Slot 中。
 
 排序属性必须出现在这一边的 Inline 投影里，第一期每一边只有一个排序键。状态 `00` 的 NULL 在升序时排在所有值之后，降序时排在所有值之前。状态 `01` 按该投影的编码类型做数值比较：有符号整数按有符号比较，无符号整数按无符号比较，浮点按 SQL 的比较规则。不能按字节序比较，否则有符号时间的负数会排到正数后面。状态 `10` 的 Inline 字节不参与比较，插入和改位置时按规范原值决定位置。
 
@@ -1401,11 +1423,34 @@ typedef struct st_graph_adj_object_slot {
     uint16 object_length;
     uint16 generation;
     uint8  itl_id;
-    uint8  flags;                    /* ALLOCATED/DELETED/MOVED */
+    uint8  flags;                    /* 低 4 位是状态，高 4 位是对象种类 */
 } graph_adj_object_slot_t;           /* 8B */
 ```
 
-Side Slot `flags` 的位是：`bit 0 ALLOCATED`、`bit 1 DELETED`、`bit 2 MOVED`，其余位 V1 必须为 0。`graph_adj_slot_t` 使用相同的三位。`MOVED` 只表示页面整理后的偏移已经改变，Locator 仍使用原来的 `object_slot` 和 `generation`。
+Side Slot `flags` 的低 4 位是状态：`bit 0 ALLOCATED`、`bit 1 DELETED`、`bit 2 MOVED`、`bit 3 COPIED`。`graph_adj_slot_t` 使用相同的四位。`MOVED` 只表示页面整理后的偏移已经改变，Locator 仍使用原来的 `object_slot` 和 `generation`。`COPIED` 只用在邻接数据页上，表示这条邻接项在迁移的新结构里已经有一份，用法见第 14 节；目录页上这一位必须为 0。
+
+目录页 Side Slot 的高 4 位是对象种类。读取先看种类，再按对应的结构解析，不靠长度或上下文猜：
+
+```text
+0     非法
+1     DIR_ENTRY     一条 graph_adj_dir_entry_t，32B
+2     OWNER_LISTS   共页上一个顶点一个方向的对象：主人头加一个或多个小列表
+3     TYPE_LIST     独占目录页上一种边的小列表：列表头加邻接项
+4     SHARD_ARRAY   graph_adj_shard_entry_t 数组，项数等于目录项的 shard_count
+5     MIGRATION     一个 graph_adj_migration_t，32B
+6–15  非法
+```
+
+邻接数据页 `graph_adj_slot_t` 的高 4 位必须为 0。共页上只允许 `OWNER_LISTS`，独占目录页上只允许其余四种。
+
+独占目录里每种边恰好有一条 `DIR_ENTRY`，按边类型查找时只比较这一种对象。小列表、分片数组和迁移对象都由自己的目录项到达，不靠枚举页面发现。目录项的 `root_locator` 有四种指向：
+
+| `root_locator` | 指向 | 目录项上的其他字段 |
+|---|---|---|
+| `object_slot = UINT16_MAX` | 这种边的邻接数据页链的第一页 | `shard_count = 1` |
+| 对象槽，种类 `TYPE_LIST` | 本目录链上的小列表 | `shard_count = 1` |
+| 对象槽，种类 `SHARD_ARRAY` | 本目录链上的分片数组 | `shard_count > 1` |
+| 对象槽，种类 `MIGRATION` | 迁移对象 | `flags` 的 `MIGRATING` 为 1；`shard_count` 和 `shard_policy` 仍描述旧结构 |
 
 `object_slot` 是稳定数组下标，页面整理只能修改 `object_offset`，不能改变Slot编号和generation。Directory Entry的MVCC归属于对应Side Slot，不在32B Payload中重复保存ITL。
 
@@ -1449,7 +1494,7 @@ typedef struct st_graph_adj_dir_page_header {
 
 前2B兼容前缀保持不变。`flags` 使用紧随前缀的第3字节，不占用兼容前缀。字段按“页面身份、对象统计、页内空间、后继页”排列，自然满足4B对齐，没有隐式填充。该格式尚未落盘，因此直接作为V1布局。
 
-V1不保存 `directory_level` 和 `prev_page`。第一期目录不是多层树。没有 `SHARED` 的独占目录页，由该顶点这个方向的已发布根沿 `next_page` 到达全部目录页，空 Locator 表示链尾。这与邻接数据页只保留 `next_page` 的规则相同。拆分页或合并页时，从已发布根扫描得到前驱，只修改前驱的 `next_page`，并在 Undo 中记录旧值；不能从链中页反向查找前驱。独占目录页的扫描必须校验页头 `owner_vid`、`direction` 和 Page Generation，并拒绝回环。`directory_version` 与本次选中的根比较，规则见本节后文。
+V1不保存 `directory_level` 和 `prev_page`。第一期目录不是多层树。没有 `SHARED` 的独占目录页，由该顶点这个方向的已发布根沿 `next_page` 到达全部目录页，空 Locator 表示链尾。这与邻接数据页只保留 `next_page` 的规则相同。拆分页或合并页时，从已发布根扫描得到前驱，只修改前驱的 `next_page`，并在 Undo 中记录旧值；不能从链中页反向查找前驱。独占目录页的扫描必须校验页头 `owner_vid`、`direction` 和 Page Generation，并拒绝回环。`directory_version` 与本次读到的根比较，规则见本节后文。
 
 `SHARED` 页的 `next_page` 固定为空 Locator，不参与任何顶点的目录链。空闲共享页只出现在第 9.1 节的字节桶中。读取一个共页对象时只使用顶点 Locator 里的 `object_slot`，并校验页标志含 `SHARED`、页头 `owner_vid` 为 0、`directory_version` 为 0、对象主人等于当前顶点。所有仍被旧快照、缓存、Buffer Pin 或 DRC 引用的页面，在引用退出前不得回收。
 
@@ -1458,17 +1503,19 @@ V1不保存 `directory_level` 和 `prev_page`。第一期目录不是多层树�
 `flags` 固定8 bit：
 
 ```text
-bit 0  PACKED
-bit 1  EXTERNAL
-bit 2  SHARDED
-bit 3  MIGRATING
+bit 0  PACKED             共页
+bit 1  EXTERNAL           某个顶点某个方向独占的目录页
+bit 2  SHARDED            V1 必须为 0
+bit 3  MIGRATING          V1 必须为 0
 bit 4  SHARED
 bit 5  IN_FREE_DIRECTORY  仅 SHARED 页：剩余空闲达到 56B，且在对应字节桶中
 bit 6  CHECKED_OUT        仅 SHARED 页：已被弹出，尚未归还
 bit 7  reserved，必须为 0
 ```
 
-`PACKED`、`EXTERNAL`、`SHARDED` 互斥。`SHARED` 必须和 `PACKED` 同时置位，并且不能和 `EXTERNAL` 或 `SHARDED` 同时置位。`MIGRATING` 可以与其中一种页面角色同时置位。`SHARED` 页的 `owner_vid` 必须为 0，`direction` 仍是 OUT 或 IN，不同方向不混在一页。页上每个对象保存自己的 `owner_vid`。没有 `SHARED` 的页由页头 `owner_vid` 表示唯一主人，bit 5 和 bit 6 必须为 0。这两位不能同时为 1。弹出、归还和“重新出现空闲”的规则与第 9.1 节的边页相同。共享页的归还条件是 `free_bytes >= 56`，并压入第 10.3 节按剩余字节划分的桶。邻接目录段使用 `schema_layout_id=0`、`slot_size=0` 的四条桶链。V1 读到 bit 7 为 1 时把页面视为损坏。
+页面角色只有两种，`PACKED` 与 `EXTERNAL` 互斥。共页同时置 `PACKED` 和 `SHARED`。独占目录页只置 `EXTERNAL`，页上有没有分片数组或迁移对象都一样。一张独占目录页可以同时放目录项、小列表、分片数组和迁移对象，页级标志表达不了这些，所以 `SHARDED` 和 `MIGRATING` 两位在 V1 不使用，对象是什么由 Side Slot 的种类决定。
+
+`SHARED` 页的 `owner_vid` 必须为 0，`direction` 仍是 OUT 或 IN，不同方向不混在一页。页上每个对象保存自己的 `owner_vid`。没有 `SHARED` 的页由页头 `owner_vid` 表示唯一主人，bit 5 和 bit 6 必须为 0。这两位不能同时为 1。弹出、归还和“重新出现空闲”的规则与第 9.1 节的边页相同。共享页的归还条件是 `free_bytes >= 56`，并压入本方向按剩余字节划分的桶。邻接目录段使用 `schema_layout_id=0`、`slot_size=0` 的八条桶链，OUT 用桶号 0–3，IN 用桶号 4–7。V1 读到 bit 2、bit 3 或 bit 7 为 1 时把页面视为损坏。
 
 共页的 `directory_version` 固定为 0。它不是某个顶点的目录发布号，读取时不和顶点目录版本比较。独占目录页和挂在其上的邻接数据页仍使用第 10.3 节的 32-bit 发布号。`DIRECT` 没有目录页，其邻接数据页的 `directory_version` 也写 0。
 
@@ -1480,11 +1527,11 @@ free_end <= 固定ITL区域起点
 itl_count <= itl_capacity
 ```
 
-`directory_version` 固定为 32 bit。它标识一条独占目录链，不表示“当前最新版本”。链的第一页在格式化时写下这个版本，挂到这条链上的后续目录页和 Adjacency Data Page 原样复制它。原地修改已发布链时不改这个号。只有发布另一条新链时，新链使用新的 `directory_version`，旧链保持原值，不能把旧页改写成新版本。
+`directory_version` 固定为 32 bit。它标识一条独占目录链，不表示“当前最新版本”。链的第一页在格式化时写下这个版本，挂到这条链上的后续目录页和 Adjacency Data Page 原样复制它。原地修改已发布链时不改这个号。只有发布另一条新链时，新链使用新的 `directory_version`，旧链保持原值，不能把旧页改写成新版本。新链的版本取这个顶点这个方向上一条独占链根页的版本加 1；此前没有独占链时取 1。0 留给共页和 `DIRECT`。分片和重分片不换目录链，新分片的邻接数据页挂在原来的链上，沿用原来的版本。
 
-读取时先按第 10.3 节的 Migration 规则选定一个根。期望版本取这个根页面上的 `directory_version`，沿途页面必须等于它。早于 `switch_scn` 的查询选中旧根，就只接受旧版本；新链已经发布也不改变这个比较。拿旧页去比目录上最新的版本，会把仍应可见的邻居判成损坏。共页和 `DIRECT` 页面写 0，不参加这个比较。它不代替 Locator `generation`、查询 SCN 或 `mapping_epoch`。不采用 16 bit：版本回绕后，旧目录页可能再次通过版本比较，造成邻居重复或丢失；写入旧页面还会破坏该方向的邻接结构。版本耗尽前必须证明该方向已经没有旧页面、缓存、Buffer Pin 和 DRC 响应，否则退休对应目录身份，禁止直接回绕复用。
+读取时，根取自本次按查询 SCN 读到的顶点槽版本。期望版本取这个根页面上的 `directory_version`，沿途页面必须等于它。查询 SCN 早于换链事务的提交 SCN 时，CR 顶点槽给出旧根，就只接受旧版本；新链已经发布也不改变这个比较。拿旧页去比目录上最新的版本，会把仍应可见的邻居判成损坏。共页和 `DIRECT` 页面写 0，不参加这个比较。它不代替 Locator `generation`、查询 SCN 或 `mapping_epoch`。不采用 16 bit：版本回绕后，旧目录页可能再次通过版本比较，造成邻居重复或丢失；写入旧页面还会破坏该方向的邻接结构。版本耗尽前必须证明该方向已经没有旧页面、缓存、Buffer Pin 和 DRC 响应，否则退休对应目录身份，禁止直接回绕复用。
 
-共页上的一个对象只属于一个顶点的一个方向。顶点描述符指向它的 Side Slot。对象以主人头开始，后面是一种或多种边的小列表：
+共页上的一个对象只属于一个顶点的一个方向，种类是 `OWNER_LISTS`。顶点描述符指向它的 Side Slot。对象以主人头开始，后面是一种或多种边的小列表：
 
 ```c
 typedef struct st_graph_shared_owner_header {
@@ -1528,7 +1575,7 @@ typedef struct st_graph_packed_adj_list_header {
 
 第一次建立邻接、换页，以及下面的删光，才会更新顶点 Locator。此后能在原页完成的增删只修改共页对象、规范边槽和空闲目录。其他顶点的插入不搬迁本对象。
 
-新对象和换页都从该方向的共享页空闲桶取页。并发事务弹出不同的页。最小对象是一条列表加一条邻接项，负载 48B，再加一个 8B Side Slot，共 56B。共享页按剩余字节分四桶：
+新对象和换页都从该方向的共享页空闲桶取页。并发事务弹出不同的页。最小对象是一条列表加一条邻接项，负载 48B，再加一个 8B Side Slot，共 56B。每个方向的共享页按剩余字节分四档。下面的档号 0–3 对 OUT 页就是桶号 0–3，对 IN 页是桶号 4–7：
 
 ```text
 free_bytes < 56                         不进入目录
@@ -1540,9 +1587,9 @@ free_bytes >= 2056                      桶 0
 
 2056B 是 2048B 对象负载加一个 8B Side Slot。取页时从「桶的上界不小于 needed」的最满桶开始，向更空的桶找第一条非空链。桶 3 的上界是 255，桶 2 是 1023，桶 1 是 2055，桶 0 没有上界。用完后按当时的 `free_bytes` 归还：达到 56B 就进入对应桶，否则离开目录。
 
-独占目录页上的小列表可以继续使用 `graph_packed_adj_list_header_t`，但整页只有一个 `owner_vid`，不再加共页主人头。超过预算的边进入 Adjacency Data Page，那里的每条 Entry 使用独立 `graph_adj_slot_t` 和 ITL。
+独占目录页上的小列表可以继续使用 `graph_packed_adj_list_header_t`，但整页只有一个 `owner_vid`，不再加共页主人头。每个小列表是一个种类为 `TYPE_LIST` 的对象，由这种边的目录项指向。超过预算的边进入 Adjacency Data Page，那里的每条 Entry 使用独立 `graph_adj_slot_t` 和 ITL。
 
-超级节点的Directory Entry指向Shard Entry数组：
+一种边分片之后，它的目录项指向一个种类为 `SHARD_ARRAY` 的对象，内容是 Shard Entry 数组：
 
 ```c
 typedef struct st_graph_adj_shard_entry {
@@ -1556,23 +1603,35 @@ typedef struct st_graph_adj_shard_entry {
 } graph_adj_shard_entry_t;           /* 32B */
 ```
 
-`lower_bound/upper_bound` 按Shard Policy解释为Hash、VID范围或时间桶边界。`graph_adj_shard_entry_t.flags` 在 V1 必须为 0。`route_epoch` 是这一组分片边界的发布代次。一次扫描只用按 `switch_scn` 选中的那个根上的边界，不把旧根和新根的边界混在一起。`directory_version` 只用来确认页面属于这条被选中的链，不拿它和目录上最新的版本比较。
+`lower_bound/upper_bound` 按Shard Policy解释为Hash、VID范围或时间桶边界。`graph_adj_shard_entry_t.flags` 在 V1 必须为 0。`route_epoch` 是这一组分片边界的发布代次。一次扫描只用本次读到的目录项版本所指的那一组分片，不把迁移前后的两组边界混在一起。`directory_version` 只用来确认页面属于这条目录链，不拿它和目录上最新的版本比较。
 
-迁移对象为：
+迁移对象只在后台复制期间存在，种类是 `MIGRATION`：
 
 ```c
 typedef struct st_graph_adj_migration {
     graph_adj_locator_t old_root;
     graph_adj_locator_t new_root;
-    knl_scn_t switch_scn;
+    uint32 edge_type_id;
+    uint16 new_shard_count;
+    uint8  new_shard_policy;
+    uint8  reserved_zero;
     uint32 route_epoch;
-    uint8 old_mode;
-    uint8 new_mode;
+    uint8  old_mode;
+    uint8  new_mode;
     uint16 flags;
 } graph_adj_migration_t;             /* 32B */
 ```
 
-查询 SCN 早于 `switch_scn` 时只走 old root，晚于或等于它时只走 new root。选定一个根之后，只使用这个根上的分片边界和这个根的 `directory_version`。新链上尚未发布的复制页对其他事务不可见。已提交的查询不把两条链拼起来读；双读补不上还留在旧链、尚未复制到新链的边。恢复时如果同一 EID 同时出现在两条已经发布的链上，按 EID 去重，不能返回两次。`old_mode/new_mode` 使用顶点描述符中的邻接模式编号。`route_epoch` 标识这一次模式切换，`flags` 在 V1 必须为 0。可见性只由 `switch_scn` 决定。
+迁移对象挂在一个发布点上。分片和重分片的发布点是这种边的目录项：目录项 `flags` 的 `MIGRATING` 置 1，`root_locator` 指向迁移对象，两者在同一条目录链上。离开 `DIRECT` 的发布点是顶点描述符：Mode 写 `MIGRATING`，Root 指向迁移对象。
+
+对象里不保存切换 SCN。切换事务的提交 SCN 在它写页面的时候还不存在。查询读哪一个结构，由它按查询 SCN 读到的发布点版本决定：
+
+- 读到的发布点带 `MIGRATING`：只读 `old_root`。分片个数和策略取目录项上的值，它们仍描述旧结构。
+- 读到的发布点不带 `MIGRATING`：读它指向的根。
+
+发布点是目录项时，这个版本由目录页的 CR 给出；是顶点描述符时由顶点页的 CR 给出。查询不把新旧两个结构拼起来读，也不需要按 EID 去重。
+
+`edge_type_id` 是正在搬迁的边类型。`new_shard_count` 和 `new_shard_policy` 描述新结构，切换时写回目录项。`old_mode/new_mode` 是写入迁移对象时该方向的 Mode 和预计切换后的 Mode，使用顶点描述符中的邻接模式编号；切换事务按当时目录里的边类型个数决定实际写入的 Mode。`route_epoch` 标识这一次迁移，`flags` 和 `reserved_zero` 在 V1 必须为 0。写入方怎样同时维护新旧结构见第 14 节。
 
 ### 10.4 形态切换
 
@@ -1584,15 +1643,22 @@ typedef struct st_graph_adj_migration {
 | `PACKED_DIRECTORY` | 新版本负载将超过 2048B，或其中一类 `entry_count` 将超过 32 | `EXTERNAL_DIRECTORY` |
 | `DIRECT` | 同一方向出现第二种 Edge Type | `EXTERNAL_DIRECTORY` |
 | `DIRECT` | 这唯一的 Edge Type 度数达到 `PROMOTE_AT_DEGREE`，默认 100000 | `SUPERNODE_SHARDED` |
-| `EXTERNAL_DIRECTORY` | 其中某一个 Edge Type 达到 `PROMOTE_AT_DEGREE` | 该类型只有一种边时改为 `SUPERNODE_SHARDED`；否则 Mode 保持 `EXTERNAL_DIRECTORY`，只把该类型的 Directory Entry 指向 Shard 数组 |
+| `EXTERNAL_DIRECTORY` | 目录页上某一类小列表将超过 32 条 | Mode 不变。这种边改挂邻接数据页 |
+| `EXTERNAL_DIRECTORY` | 其中某一个 Edge Type 达到 `PROMOTE_AT_DEGREE` | 这种边的目录项改为指向分片数组。该方向只有这一种边时 Mode 改为 `SUPERNODE_SHARDED`，否则 Mode 保持 `EXTERNAL_DIRECTORY` |
+| `SUPERNODE_SHARDED` | 同一方向出现第二种 Edge Type | `EXTERNAL_DIRECTORY`。同一事务加一条目录项并改 Mode，根和已有分片不动 |
+| `EXTERNAL_DIRECTORY` 或 `SUPERNODE_SHARDED` | 已分片的边需要改变分片个数 | Mode 不变。按第 14 节重分片 |
 
-第一条边不进入 `DIRECT`，因此不为一度顶点分配独占邻接页。`DIRECT` 仍然表示描述符直接指向单一 Edge Type 的邻接数据页，精确计数放在顶点 `edge_count_hint`；自动切换不产生这种形态，避免后续插入为了维护精确计数而串行在顶点页上。`EXTERNAL` 即使只有一种边，也用 Directory Entry 的 64-bit `edge_count` 保存精确计数。
+第一条边不进入 `DIRECT`，因此不为一度顶点分配独占邻接页。`DIRECT` 仍然表示描述符直接指向单一 Edge Type 的邻接数据页，精确计数放在顶点 `edge_count_hint`；自动切换不产生这种形态，避免后续插入为了维护精确计数而串行在顶点页上。`EXTERNAL` 即使只有一种边，Directory Entry 的 64-bit `edge_count` 也只是提示，规则见第 8.1 节。
 
-本页放得下的修改留在共页，放不下就换到另一张共页，规则见第 10.3 节。只有对象本身超过 2048B 或某一类超过 32 条时才进入独占目录页。超过阈值的那一类改挂到独占邻接数据页；仍低于阈值的其他类可以留在独占目录页的 Packed 列表中。只有一种边且度数达到阈值时，顶点 Mode 改为 `SUPERNODE_SHARDED`。多种边里只有一种达到阈值时，不把其他边一并分片。
+本页放得下的修改留在共页，放不下就换到另一张共页，规则见第 10.3 节。只有对象本身超过 2048B 或某一类超过 32 条时才进入独占目录页。超过阈值的那一类改挂到独占邻接数据页；仍低于阈值的其他类可以留在独占目录页的小列表中。只有一种边且度数达到阈值时，顶点 Mode 改为 `SUPERNODE_SHARDED`。多种边里只有一种达到阈值时，不把其他边一并分片。`EXTERNAL_DIRECTORY` 和 `SUPERNODE_SHARDED` 的根都是独占目录链的第一页，两者之间改 Mode 不搬数据。`SUPERNODE_SHARDED` 要求该方向恰好有一条目录项，并且它指向分片数组。`EXTERNAL_DIRECTORY` 没有这个限制：只有一种已分片的边而 Mode 仍是 `EXTERNAL_DIRECTORY` 也合法，读法相同。
 
 默认分片是 `HASH(neighbor_vid)`，`MIN_SHARDS=16`，每片目标 65536 条，`MAX_SHARDS=256`。第一期不因为删除而从 `EXTERNAL_DIRECTORY`、`SUPERNODE_SHARDED` 或 `DIRECT` 自动退回更低形态，避免度数在阈值附近来回切换。`PACKED_DIRECTORY` 在该方向已经没有可见边时回到 `NO_ADJACENCY`：同一事务把对象槽标为删除，Locator 置空，`edge_count_hint` 写 0。这不经过 Migration 对象。再插入仍从共页建立第一条边。
 
-`PACKED→EXTERNAL` 和之后进入 `SUPERNODE_SHARDED` 的切换，一律先写 Migration 对象和 `switch_scn`，再原子发布新的 Mode 与 Root。新链使用新的 `directory_version`，旧链的版本不改。`switch_scn` 提交之前，该方向的新边仍写旧根。查询按第 10.3 节用 SCN 选择一个根，并用这个根自己的 `directory_version` 校验沿途页面。超级节点的分批复制和尾部补齐见第 14 节。共页之间的换页只更新 Locator。
+切换有两种做法。
+
+`PACKED→EXTERNAL`，以及独占目录页上的小列表改挂邻接数据页，由触发它的那个写入事务在同一事务里完成，不写迁移对象。要搬的对象不超过 2048B，并且整体只有一个 ITL，这个事务占住它之后，别的写入要等它结束。事务建好新的目录链或数据页，把全部邻接项写过去，再原子更新顶点的 Mode 与 Root，或者目录项的 `root_locator`。新目录链使用新的 `directory_version`，旧对象不改。查询 SCN 早于这个事务提交 SCN 时，CR 给出旧的顶点槽或旧的目录项，仍然读旧对象。等在旧对象上的写入在它提交后重新读顶点槽，写进新结构。这个事务回滚时，顶点槽和目录项恢复原值，新建的页作废。
+
+分片和重分片要搬的边太多，放不进一个事务，使用第 14 节的迁移对象。共页之间的换页只更新 Locator。
 
 ## 11. 邻接项与三类 Inline Properties
 
@@ -1709,7 +1775,7 @@ typedef struct st_graph_adj_data_page_header {
     uint16 shard_count;
     uint16 entry_size;
     uint16 slot_count;
-    uint16 reserved_zero1;
+    uint16 ordered_count;           /* 顺序数组的长度；没有排序键时为 0 */
     uint32 live_count;
     uint32 flags;
     graph_adj_locator_t next_page;
@@ -1725,17 +1791,22 @@ typedef struct st_graph_adj_data_page_header {
 `free_begin` 是下一个 Entry Payload 的写入位置。没有排序键时，`free_end` 是反向增长的 Side Slot 数组起点，可用空间为 `free_end - free_begin`。有排序键时，`free_end` 指向顺序数组，紧挨在 Side Slot 的低地址一侧：
 
 ```text
-order_bytes = live_count * 2
+order_bytes = ordered_count * 2
 ordered_slot[i] 为 uint16 槽号
 Side Slot 数组起点 = align8(free_end + order_bytes)
 ```
 
-顺序数组的长度等于 `live_count`。查询按 `ordered_slot[0 .. live_count)` 扫描，不按槽号扫描。插入先沿页链找到键应该落入的页，再在该页的顺序数组里二分，只挪动这个数组，邻接项本体仍写在 `free_begin` 之后。删除把槽标成删除，并从当前数组拿掉；旧数组、旧 `free_end` 和旧 `live_count` 写入 Undo。没有排序键的页不建这个数组。页面整理可以移动 Payload 并更新 Side Slot 中的 `entry_offset`，但不能改变稳定槽号和 generation。读取时必须满足：
+顺序数组的长度是 `ordered_count`。它包含所有还没有回收的槽，已经标删除、等待回收的项也在里面。查询按 `ordered_slot[0 .. ordered_count)` 扫描，不按槽号扫描，每一项仍按 Side Slot 的 ITL 判断可见性。插入先沿页链找到键应该落入的页，再在该页的顺序数组里二分，只挪动这个数组，邻接项本体仍写在 `free_begin` 之后。
+
+删除只在 Side Slot 上写删除标记，不动数组。这样回滚删除时不需要在页上重新找 2 字节的空位，旧快照也能在原来的位置读到这一项。安全回收时才把槽从数组里拿掉，并把 `ordered_count` 减 1。
+
+数组是页上所有事务共用的。Undo 不保存整个旧数组，只记录“放入了槽 n”或“挪动了槽 n”，回滚时按第 7.6 节在当前数组上做相反的操作。没有排序键的页不建这个数组，`ordered_count` 为 0。页面整理可以移动 Payload 并更新 Side Slot 中的 `entry_offset`，但不能改变稳定槽号和 generation。读取时必须满足：
 
 ```text
 header_end <= free_begin <= free_end
-有排序键时 align8(free_end + live_count * 2) <= 固定ITL区域起点
-无排序键时 free_end <= 固定ITL区域起点
+ordered_count <= slot_count
+有排序键时 align8(free_end + ordered_count * 2) <= 固定ITL区域起点
+无排序键时 ordered_count == 0 且 free_end <= 固定ITL区域起点
 itl_count <= itl_capacity
 ```
 
@@ -1743,9 +1814,9 @@ itl_count <= itl_capacity
 
 按键顺序扫描时可以停。降序链上，某一页的第一条已经小于下界，这一页的其余项和后面的页都更旧，不再打开。升序链上，某一页的第一条已经大于上界，就停止。状态 `10` 的项在比较前先取规范原值，不能因为它的 Inline 字节无效而把它排错或跳过。
 
-`slot_count` 是 Side Slot 高水位。恢复和校验仍逐个检查这些槽，不能用 `live_count` 代替槽高水位。`live_count` 是这一页当前版本的项数。有排序键时它等于顺序数组的长度。插入和删除在同一事务里加减它，Undo 恢复旧值。它只描述这一页，不代替目录或分片上的提示计数。`shard_id` 从 0 开始，未分片页面的 `shard_id=0` 且 `shard_count=1`。`flags` 在 V1 必须为 0；页面身份由 `owner_vid`、`direction`、`edge_type_id` 和 `shard_id` 校验。
+`slot_count` 是 Side Slot 高水位。恢复和校验仍逐个检查这些槽，不能用 `live_count` 代替槽高水位。`live_count` 是这一页当前版本里没有标删除的项数。有排序键时它不超过 `ordered_count`。插入和删除在同一事务里加减它，回滚做相反的加减。它只描述这一页，不代替目录或分片上的提示计数。`shard_id` 从 0 开始，未分片页面的 `shard_id=0` 且 `shard_count=1`。`flags` 在 V1 必须为 0；页面身份由 `owner_vid`、`direction`、`edge_type_id` 和 `shard_id` 校验。
 
-`next_page` 形成同一个 `(owner_vid, direction, edge_type_id, shard_id)` 的页面链。每次进入页面必须校验这些字段、Schema Layout 和 Page Generation。从独占目录链进入的页，`directory_version` 必须等于本次选中的根页上的版本。`DIRECT` 页和共页的 `directory_version` 为 0，不做这个比较。
+`next_page` 形成同一个 `(owner_vid, direction, edge_type_id, shard_id)` 的页面链。每次进入页面必须校验这些字段、Schema Layout 和 Page Generation。从独占目录链进入的页，`directory_version` 必须等于本次读到的根页上的版本。`DIRECT` 页和共页的 `directory_version` 为 0，不做这个比较。
 
 Phase 1查询扫描页内可见Adjacency Entry及其Inline状态，不能依赖页面级范围或集合摘要跳页。Zone Map、Bloom Filter和 `invalid_projection_mask` 只有在基准测试证明收益后，才作为 `adj_data_format_version=2` 的追加字段引入；V2必须增加 `header_bytes` 并注册精确长度。已有V1页面通过后台整页重写升级，不能在原Header中原地扩展。启用V2前仍受集群兼容矩阵和全节点写入门禁约束。
 
@@ -1926,7 +1997,13 @@ Inline Edge Capacity = 0
 | `owner_generation` | `UINT16` | 必须等于 `owner_id` 中的 generation |
 | `schema_layout_id` | `UINT16` | 这一行写入时的布局；可以与槽的布局不同 |
 
-`08` 和 `22` 仍保存现有 8B `rowid_t`。没有属性行时写 `INVALID_ROWID`。读取使用现有 PCR Heap 接口，并沿用堆行迁移链。取回行之后先比较身份：顶点行的 `owner_id` 必须等于槽的 VID，边行必须等于槽的 EID，`owner_generation` 必须等于该槽的 generation。这两个字段不匹配，视为陈旧 RowID 或损坏，不能把该行返回给其他顶点或边。
+`08` 和 `22` 仍保存现有 8B `rowid_t`。没有属性行时写 `INVALID_ROWID`。读取使用现有 PCR Heap 接口，并沿用堆行迁移链。取回行之后先比较身份：顶点行的 `owner_id` 必须等于槽的 VID，边行必须等于槽的 EID，`owner_generation` 必须等于该槽的 generation。这两个字段不匹配，视为损坏，不能把该行返回给其他顶点或边。
+
+槽里的 RowID 在这条属性行存活期间不变，所以不存在“陈旧 RowID”这种正常情况：
+
+- 行内更新变长时，PCR Heap 用行迁移链处理，行的 RowID 不变。
+- 属性表是图的内部表，不接受用户直接执行的 DML，也不接受 `ALTER TABLE ... SHRINK SPACE` 这类会移动行、改变 RowID 的操作。
+- 属性表需要整理时由图代码完成。同一事务插入新行、把槽里的 RowID 改成新行、删除旧行。按旧快照读的查询通过 CR 读到旧槽和旧行。
 
 `schema_layout_id` 不要求与槽相等。槽和属性行的布局都必须属于同一个顶点类型或同一个边类型，并且都不是 0。两者可以一个仍是旧布局、一个已经是该类型更新后的布局。第 18.2 节把新布局才有的值先写入属性行、规范槽暂时保持旧布局时，用的就是这种组合。读取时槽用槽的布局解码，属性行用行上的布局解码，不能拿槽的布局去解释属性行。布局属于其他类型时视为损坏。业务表的物理位置继续单独缓存，并用业务主键校验。
 
@@ -1934,7 +2011,7 @@ Inline Edge Capacity = 0
 
 ## 14. 超级节点
 
-超过配置度数后，目录切换到 `SUPERNODE_SHARDED`。分片策略包括：
+一种边超过配置度数后，它的目录项改为指向分片数组。该方向只有这一种边时，顶点 Mode 写成 `SUPERNODE_SHARDED`。分片策略包括：
 
 - 按邻居 VID 哈希；
 - 按邻居 VID 范围；
@@ -1944,15 +2021,34 @@ Inline Edge Capacity = 0
 
 默认按邻居 VID 哈希，使百万级邻接可并行扫描。时间窗口查询为主的边使用时间范围分片。
 
-一个方向上的边不是一条溢出链。进入 `SUPERNODE_SHARDED` 之后，每个分片有自己的 `next_page` 邻接数据页链，分片之间靠 Shard Entry 并列。查询只打开这次选中的根上、边界覆盖目标的那些分片。
+一个方向上的边不是一条溢出链。一种边分片之后，每个分片有自己的 `next_page` 邻接数据页链，分片之间靠 Shard Entry 并列。查询只打开本次读到的目录项版本所指的那一组分片里、边界覆盖目标的那些。
 
-重分布不能让已经提交的边从旧快照中消失：
+分片和重分片把一种边从旧结构搬到一组新分片。旧结构是一条邻接数据页链，或者一组旧分片。边太多，搬迁放不进一个事务，所以由后台分批复制。复制期间读和写都不停，写入方同时维护新旧两个结构：
 
-1. 后台按 EID 分批把旧链上已经提交的边复制到新分片链。每一批是一个独立事务。新链使用新的 `directory_version`。此时顶点根仍指向旧结构，其他事务看不到新链。
-2. 复制期间新插入仍写旧结构，并随旧根对对应 SCN 可见。
-3. 切换事务先阻止该方向的新插入提交到旧结构，再把尚未复制的尾部在同一事务中复制到新链，然后写入 Migration 对象和 `switch_scn`，并发布新的 Mode 与 Root。被挡住的插入在发布之后只写新分片。
-4. 查询 SCN 早于 `switch_scn` 时只读旧根和旧分片边界；晚于或等于它时只读新根和新边界。一次扫描不混用两套边界，也不把尚未发布的复制页和旧链拼在一起。
-5. 旧快照、Undo、Buffer Pin 和 DRC 引用都结束后，再回收旧页。
+```text
+旧结构   搬迁期间一直完整。带 MIGRATING 的查询只读它
+新结构   后台逐步补齐。切换之后的查询只读它
+```
+
+步骤如下。
+
+1. 开始。一个事务在这条目录链上建好新的分片数组和每个分片的第一张邻接数据页，写入迁移对象，再把这种边的目录项置 `MIGRATING` 并指向迁移对象。新页沿用这条链的 `directory_version`，新分片项的 `route_epoch` 取旧值加 1。这个事务回滚时，新建的对象全部撤销。
+2. 写入方怎样知道在搬迁。写入的每条语句都重新读目录项，不跨语句缓存。读的是最新的已提交版本；目录项上有未提交的修改时，按它的上一个已提交版本处理。读到 `MIGRATING` 就按第 3 步双写。
+3. 双写。插入在同一事务里写旧结构和新结构各一份，旧结构那一份的 Side Slot 从一开始就带 `COPIED`。删除和修改先改旧结构的那一项；这一项带 `COPIED` 时，再按分片规则和 EID 在新结构里找到对应的项，做同样的修改。不带 `COPIED` 的项只改旧结构。修改排序键时，新旧两处各自按第 11.2 节的规则调整位置。在旧结构里找不到要改的项时，重新读目录项后重试。新旧两处的页按第 16.5 节的顺序一起加锁，回滚时两处一起撤销。
+4. 没读到 `MIGRATING` 的写入方。开始事务提交之前读过目录项的语句不知道搬迁，它只写旧结构，插入的项不带 `COPIED`。这类写入由后台复制补上。任何写入方碰到带 `COPIED` 的项，都必须重新读目录项，再按第 3 步处理，不能只改旧结构。
+5. 后台复制。后台沿旧结构的页链逐页扫描，不靠 EID 的大小判断进度。对每一条没有 `COPIED`、也没有被已提交事务删除的项：这一项的 ITL 上还有未结束的事务时，本遍跳过；否则在一个事务里占住它的 ITL，给它置 `COPIED`，并把它插入新结构。这个事务回滚时，标记和新结构里的那一项一起撤销。一批处理若干项，一批一个事务。一条项只可能由它的插入者或后台放进新结构一次，两者靠旧项上的 `COPIED` 和 ITL 互斥。邻接数据页拆页搬动邻接项时保留 `COPIED`。
+6. 等待。集群里所有会话的最小快照 SCN 超过开始事务的提交 SCN 之后，第 4 步那类不知情的语句已经全部结束，此后旧结构里不会再出现新的不带 `COPIED` 的项。最小快照 SCN 就是内核用来判断 Undo 能否回收的那个值。
+7. 收尾。后台继续整遍扫描，直到一遍下来每条项要么带 `COPIED`，要么已经被已提交的事务删除。碰到不带 `COPIED`、但 ITL 上还有未结束事务的项，等那个事务结束后重扫。
+8. 切换。一个事务修改目录项：`root_locator` 指向新分片数组，`shard_count` 和 `shard_policy` 写成新值，清掉 `MIGRATING`，并把迁移对象标成删除。该方向只有这一条目录项时，同一事务把顶点 Mode 写成 `SUPERNODE_SHARDED`。切换不阻塞写入：第 7 步之后新旧结构里的有效项一一对应，仍在进行的写入事务都在双写，它们的新结构那一份带着自己的 ITL，提交与否照常判断。
+9. 回收。切换之前读过目录项的语句还会双写旧结构，按旧快照读的查询还会读旧结构。最小快照 SCN 超过切换事务的提交 SCN，并且旧页上的 Undo、Buffer Pin 和 DRC 引用都结束之后，才回收旧结构的页、旧分片数组和迁移对象。
+
+读的规则见第 10.3 节。查询读到带 `MIGRATING` 的目录项版本就读旧结构，读到切换之后的版本就读新结构。新结构里由后台复制进来的项，提交 SCN 是复制事务的 SCN，早于切换事务，所以切换之后的查询都能看到它们。
+
+行锁冲突始终能在一处发现。搬迁期间所有写入方都先改旧结构里的那一项，在它的 ITL 上排队。切换之后新来的写入方只改新结构，而仍在双写的事务也改新结构，两者在新结构那一项的 ITL 上排队。
+
+迁移任务不另建 Catalog。实例重启后，第一个读到 `MIGRATING` 目录项的读或写把这种边重新登记给后台。后台从旧页链的开头重新扫描，已经带 `COPIED` 的项直接跳过。
+
+离开 `DIRECT` 使用相同的步骤，发布点换成顶点描述符。第一期不自动产生 `DIRECT`，也不实现这条路径。
 
 分片分散到多个页面和 DRC bucket。每一片内部仍是一条 `next_page` 链。
 
@@ -2064,18 +2160,17 @@ PACKED_DIRECTORY
  → 对象主人头的 owner_vid 等于当前顶点
  → 在该对象的列表中查找CLICKED
 
-EXTERNAL_DIRECTORY
- → 读取Directory Root
- → 按edge_type_id查找graph_adj_dir_entry_t
-
-SUPERNODE_SHARDED
- → 读取Shard Directory
- → 根据邻居Hash、VID范围或时间谓词裁剪Shard
+EXTERNAL_DIRECTORY 或 SUPERNODE_SHARDED
+ → Root 是独占目录链的第一页
+ → 以query_scn构造目录页的CR版本
+ → 在种类为 DIR_ENTRY 的对象里按edge_type_id查找graph_adj_dir_entry_t
+ → 目录项带 MIGRATING：读迁移对象，只走 old_root
+ → root_locator 指向数据页链：从第一页开始扫描
+ → root_locator 指向 TYPE_LIST：读小列表
+ → root_locator 指向 SHARD_ARRAY：根据邻居Hash、VID范围或时间谓词裁剪Shard
 
 MIGRATING
- → 读取Migration对象
- → 按query_scn和switch_scn只选择old root或new root
- → 只扫描这个根；恢复时同一EID出现两次才按EID去重
+ → 第一期不产生；读到时报不支持
 ```
 
 进入每张Adjacency Page时必须校验：
@@ -2088,7 +2183,7 @@ schema_layout_id可读
 root locator generation匹配
 SHARED 页：页头 owner_vid 为 0，next_page 为空 Locator，对象主人等于当前顶点，directory_version 为 0
 独占页：页头 owner_vid 等于当前顶点
-独占目录链上的页：directory_version 等于本次选中的根页上的版本
+独占目录链上的页：directory_version 等于本次读到的根页上的版本
 DIRECT 或共页：directory_version 为 0，不做目录版本比较
 ```
 
@@ -2147,7 +2242,8 @@ candidate VID → 26/05 → 07 热属性 → 必要时 08/24
 4. 在 B 的分区写 16 的 IN 项：neighbor_vid=A、eid=同一EID
 5. 必要时创建或扩展 14、15
 6. 写 Undo/Redo
-7. 同一事务提交
+7. 复查 A 和 B 的顶点槽，规则见下面第 6 条
+8. 同一事务提交
 ```
 
 任一页面修改失败，事务整体回滚。
@@ -2159,8 +2255,11 @@ candidate VID → 26/05 → 07 热属性 → 必要时 08/24
 3. 属性堆表和 PCR B-tree 使用它们原有的加锁顺序。先插入属性行并释放堆页和索引页，得到 `rowid_t`，再执行第 2 步把 RowID 写入图槽。图页 Latch 不和堆页、索引页交叉持有。
 4. 第一次发布、换到另一张共页、该方向删光后回到 `NO_ADJACENCY`，或改变 Mode 时，该顶点页加入第 2 步。能在原共页完成的插入只修改共页对象、规范边槽和空闲目录，不回写两端顶点槽。`DIRECT` 的精确计数在顶点槽，因此插入要锁住该方向的主人顶点页。`EXTERNAL` 和 `SUPERNODE_SHARDED` 的热路径不修改顶点槽，也不修改 Directory Entry 或 Shard Entry 的 `edge_count`。插入和删除只加减已经要闩住的那张邻接数据页的 `live_count`。
 5. 分裂导致页集合变化时，释放全部数据页 Latch，把新页加入集合后重试。重试继续使用已经分配的 EID，不能再分配一条边。
+6. 两条邻接项写完并释放数据页 Latch 之后，再读一次 A 和 B 的顶点槽。这一次读页上的当前版本，不读快照。VID 的 generation 与槽不一致，或者槽已经被已提交的事务删除，这条语句报端点不存在并回滚。槽上的删除标记属于另一个未结束的事务时，在这个槽的 ITL 上等它结束，再重新判断。本事务自己的修改按已生效处理。插入开始时已经读过这两个槽；复查时顶点页的 LSN 没有变，可以直接通过。
 
-第一次创建邻接、共页换页，以及 `PACKED` 删光后回到 `NO_ADJACENCY`，都在 Vertex Slot 的 PCR ITL 下原子更新 Mode Nibble 和 Descriptor Root。换页不改变 Mode，也不写 Migration 对象。发生 `PACKED→EXTERNAL→SHARDED` 转换时，先完整构造新 Root，再按同样方式发布。`DIRECT` 若已经存在，离开它时同样先写 Migration 对象。旧查询通过 CR Vertex Slot 读取旧 Root；只有旧快照结束后才回收旧对象。Mode 和 Root 不能分两次无版本写入。
+第 6 条和第 16.6 节删除顶点的检查配成一对。插入先写邻接项、后看顶点槽；删除顶点先标顶点槽、后看邻接。两边至少有一边能看到对方，不会出现边提交了而端点已经删除的情况。
+
+第一次创建邻接、共页换页，以及 `PACKED` 删光后回到 `NO_ADJACENCY`，都在 Vertex Slot 的 PCR ITL 下原子更新 Mode Nibble 和 Descriptor Root。换页不改变 Mode，也不写迁移对象。`PACKED→EXTERNAL` 由触发它的事务先完整构造新目录链，再按同样方式发布，同样不写迁移对象，规则见第 10.4 节。分片和重分片的发布点是目录项，不是顶点槽：顶点的 Root 不变，后台按第 14 节搬迁，切换事务最多只改 Mode。旧查询通过 CR 顶点槽或 CR 目录项读到旧结构；只有旧快照结束后才回收旧对象。Mode 和 Root 不能分两次无版本写入。
 
 ### 16.6 删除边和顶点
 
@@ -2170,12 +2269,23 @@ candidate VID → 26/05 → 07 热属性 → 必要时 08/24
 Canonical Edge Slot
 源顶点OUT Adjacency Entry
 目标顶点IN Adjacency Entry
-必要的Directory计数
 ```
 
-Directory Entry 和 Shard Entry 的计数可以延迟修正，修正后的值只能偏大，不能用来判断没有边。三个可见记录必须原子删除。该方向是 `PACKED_DIRECTORY` 且删完后已经没有可见边时，同一事务还要删除共页对象槽，并把顶点这个方向设为 `NO_ADJACENCY`。`EXTERNAL` 和 `SUPERNODE_SHARDED` 只把对应计数降为 0，第一期不退回共页。只有早于删除SCN的查询全部结束后，Adjacency Object Slot和Canonical Edge Slot才允许递增generation并复用。
+同一事务还要维护这两条邻接项所在位置的计数：在邻接数据页上把 `live_count` 减 1；在共页对象或独占目录页的小列表里把 `entry_count` 减 1，共页对象的 `total_edge_count` 也减 1。Directory Entry 和 Shard Entry 的 `edge_count` 是提示，删除不去改它，由第 8.1 节列出的时机刷新，不能用来判断没有边。
 
-第一期普通 `DELETE vertex` 采用 `RESTRICT`：只要任一方向存在可见边就拒绝。`DETACH DELETE` 同步删除所有入边、出边和Canonical Edge后再删除Vertex；不提供可能留下悬空 `neighbor_vid` 的异步清理。Vertex Slot只有在全部邻接清理且旧快照结束后才能复用。
+三个可见记录必须原子删除。该方向是 `PACKED_DIRECTORY` 且删完后已经没有可见边时，同一事务还要删除共页对象槽，并把顶点这个方向设为 `NO_ADJACENCY`。`EXTERNAL` 和 `SUPERNODE_SHARDED` 删光之后保持原来的 Mode 和目录，第一期不退回共页。只有早于删除SCN的查询全部结束后，Adjacency Object Slot和Canonical Edge Slot才允许递增generation并复用。
+
+第一期普通 `DELETE vertex` 采用 `RESTRICT`：只要任一方向存在边就拒绝。`DETACH DELETE` 同步删除所有入边、出边和Canonical Edge后再删除Vertex；不提供可能留下悬空 `neighbor_vid` 的异步清理。Vertex Slot只有在全部邻接清理且旧快照结束后才能复用。
+
+删除顶点和并发的建边按下面的顺序配合，两种删除都一样：
+
+1. 先在顶点槽上写删除标记。这一步占住槽的 ITL。该方向第一次发布邻接也要占这个 ITL，所以它会在这里排队。
+2. 释放顶点页 Latch，再检查 OUT 和 IN 两个方向的邻接。检查读页上的当前版本，不读快照。`DETACH DELETE` 在这一步先删掉当前版本里的边，再做检查。
+3. 存在已提交且没有删除的邻接项：`RESTRICT` 报错，语句回滚，顶点槽的删除标记随之撤销。
+4. 某条邻接项上有另一个未结束事务的插入或删除：在这条项的 ITL 上等它结束，再从第 2 步重新检查。未提交的删除也要等，因为它回滚之后这条边仍然存在。
+5. 两个方向都没有上面两种情况，删除才算通过。
+
+建边在第 16.5 节第 6 条等顶点槽，删除顶点在这里等邻接项，两者可能互相等待。这种情况由现有的事务死锁检测处理，其中一方回滚。
 
 ## 17. 用户接口
 
@@ -2686,7 +2796,7 @@ status_t graph_expand(graph_handle_t *handle,
 
 `access_mode` 固定为 `GRAPH_ACCESS_READ` 或 `GRAPH_ACCESS_WRITE`。所有定位API显式接收Graph Handle，因为相同的64-bit VID/EID值在不同Graph中可以合法存在。Reader成功定位后，在Mapping Guard保护下进入并Pin Buffer、校验Page Identity和 `mapping_version`，然后可以释放Guard。Writer必须继续持有Guard直到取得DRC X和Page Latch、再次校验Version、完成修改并生成Redo，之后才能调用 `graph_mapping_guard_release()`。`graph_adj_open()` 在内部复制Vertex Descriptor后释放Vertex Page latch，再解析Directory/Data Page；`graph_adj_close()` 必须释放当前Buffer、CR Page、Mapping Guard和远程预取资源。
 
-ID构造函数返回 `status_t`，在写入输出参数前校验generation非0、保留值、Virtual Partition范围以及 `logical_page_no <= 0xFFFFFF`；禁止静默截断超出持久化位宽的输入。`graph_adj_resolve()` 使用 `query_scn` 构造Directory Object的CR版本并决定Migration old/new root。
+ID构造函数返回 `status_t`，在写入输出参数前校验generation非0、保留值、Virtual Partition范围以及 `logical_page_no <= 0xFFFFFF`；禁止静默截断超出持久化位宽的输入。`graph_adj_resolve()` 使用 `query_scn` 构造顶点槽和目录项的 CR 版本。读到的目录项带 `MIGRATING` 时返回迁移对象里的 `old_root`，否则返回目录项指向的根。
 
 未实现的存储修改和遍历返回明确错误，不能伪造成功。
 
@@ -2798,25 +2908,29 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 - Inline Edge字段保持零值，低度边进入多个顶点共用的 Packed 页；同一页的对象主人各不相同，页头 `owner_vid` 为 0；
 - 共页对象超过 2048B 或单类 32 条后才切换到独占目录页；本页放不下时换到另一张共页，Mode 保持 `PACKED_DIRECTORY`；该方向没有可见边时回到 `NO_ADJACENCY`；旧快照仍读取旧对象；
 - OUT 与 IN 各自保存排序字节和升降序；`0x00` 表示这一边不排序，`0x80` 表示按该方向投影 0 排序；`CLICKED` 两边的 timestamp 降序都使用 `0x80`；
-- 边页空闲目录按四档空闲比例分桶；共享目录页按剩余字节分四桶。有资格进入目录的页要么在唯一一个桶中，要么处于 `CHECKED_OUT`；弹出后仍满足归还条件就必须归还；
+- 边页空闲目录按四档空闲比例分桶；共享目录页按方向各分四桶，OUT 用桶号 0–3，IN 用桶号 4–7，OUT 的写入取不到 IN 页。有资格进入目录的页要么在唯一一个桶中，要么处于 `CHECKED_OUT`；弹出后仍满足归还条件就必须归还；
+- 空闲目录的弹出和归还是只写 Redo 的独立原子操作，用户事务回滚不把页放回栈里；弹出后崩溃或事务回滚留下的 `CHECKED_OUT` 页，在页上所有 ITL 的事务结束后由下一个持有该页 X Latch 的写入、回滚或回收归还；
+- 共用页面结构的逻辑 Undo：两个事务在同一页各分配一个槽，先分配的回滚后，另一个事务的位图位、`used_slots`、`live_count` 和顺序数组项都还在；
 - `virtual_partition_count` 和 `placement_partition_count` 为 `UINT32`，分区号字段保持 16 bit，个数不超过 65536；
 - 0/8/16B 方向属性预算；
 - Adjacency Directory Header为36B，前2B兼容前缀不变，`directory_version` 仍为32 bit；
 - 独占目录链只有 `next_page`，拆分和合并从已发布根扫描前驱；共页的 `next_page` 为空，空闲页走字节桶；旧引用退出前不回收页面；
 - `live_object_count` 为16 bit且不超过 `object_count`，回绕被拒绝；读取按 `object_count` 扫描全部Slot；
-- Directory页8 bit `flags` 的保留位为1时拒绝解析；
-- `directory_version` 在目录页和邻接数据页都固定为32 bit；比较的是本次选中的根页版本，新链发布后旧链仍按自己的版本可读；16 bit回绕不得被当作当前目录，旧引用未退出时禁止复用；
-- DIRECT、PACKED、EXTERNAL、SHARDED和MIGRATING Root解析；
-- Packed对象晋升External Directory时旧快照读取旧Root、新快照读取新Root；`switch_scn` 提交前的新边仍在旧根上，提交后的查询不会漏掉这条边；
-- 超级节点重分布按 EID 分批复制；切换事务补齐尾部并发布 `switch_scn`；一次扫描只用一个根的分片边界；每个分片保留自己的 `next_page` 链；
+- Directory页8 bit `flags` 的 bit 2、bit 3、bit 7 为1时拒绝解析；
+- 目录页 Side Slot 的对象种类：种类 0 和 6–15 拒绝解析；共页上只接受 `OWNER_LISTS`；按边类型查找只比较 `DIR_ENTRY`；目录项的 `root_locator` 与它指向的对象种类、`shard_count` 不一致时视为损坏；
+- `directory_version` 在目录页和邻接数据页都固定为32 bit；比较的是本次读到的根页版本，新链发布后旧链仍按自己的版本可读；新链版本等于上一条独占链的版本加 1，分片和重分片不改版本；16 bit回绕不得被当作当前目录，旧引用未退出时禁止复用；
+- DIRECT、PACKED、EXTERNAL 和 SHARDED 的 Root 解析；`EXTERNAL_DIRECTORY` 与 `SUPERNODE_SHARDED` 解析到同一个目录根；`SUPERNODE_SHARDED` 的顶点出现第二种边后 Mode 回到 `EXTERNAL_DIRECTORY`，已有分片不动；
+- Packed对象晋升External Directory、小列表改挂邻接数据页都在一个事务内完成：旧快照读取旧对象，新快照读取新结构；等在旧对象上的写入在提交后写进新结构；该事务回滚后顶点槽和目录项恢复原值；
+- 分片和重分片：搬迁期间带 `MIGRATING` 的查询只读旧结构且结果完整；双写的插入、删除和修改在新旧结构里一致；不知情的写入由后台补上；已带 `COPIED` 的项被删除或修改后，新结构里的那一份同步变化；复制事务回滚后 `COPIED` 和新结构里的项一起消失；切换不阻塞写入，切换后的查询不漏边、不重复；最小快照 SCN 超过切换提交 SCN 之前不回收旧结构；重启后后台从头扫描并跳过已带 `COPIED` 的项；每个分片保留自己的 `next_page` 链；
+- 建边和删除顶点并发：两个事务各自提交之后，不存在端点已删除的边；互相等待时由死锁检测回滚其中一方；未提交的删边回滚后，等待中的删除顶点按 `RESTRICT` 被拒绝；
 - Directory/Adjacency Side Slot整理不改变object_slot和generation；
 - OUT Entry保存dst VID、IN Entry保存src VID，并按对方VID跨分区分桶；
 - 顶点段第一期只推进 `next_logical_page_no`，序号由逻辑页号和槽号算出；高水位以下的空槽回收留到第二期，复用原来的 `local_sequence`；
-- 有排序键的邻接数据页按 `ordered_slot` 扫描，比较使用编码类型的数值；更新排序键不改变 EID；降序链从链头读到整页越界后停止；
+- 有排序键的邻接数据页按 `ordered_slot[0 .. ordered_count)` 扫描，比较使用编码类型的数值；标删除的项留在数组里，回滚删除不需要重新找空间，安全回收时才拿掉；更新排序键不改变 EID；降序链从链头读到整页越界后停止；
 - Directory Entry 和 Shard Entry 的 `edge_count` 是提示，热路径只更新数据页 `live_count`；提示为 0 不能跳过数据；
 - `schema_layout_id` 在图内从 1 统一编号；边布局分别记录 `edge_inline_bytes`、`out_inline_bytes` 和 `in_inline_bytes`；
 - Phase 1 Adjacency Data Header为56B，不包含Zone Map、Bloom或页面级失效掩码；V2摘要只能通过新Format Version和整页重写启用；
-- Property Row的 `owner_id` 和 `owner_generation` 必须等于槽；同一类型的新旧 `schema_layout_id` 各自解码，其他类型的布局视为损坏；
+- Property Row的 `owner_id` 和 `owner_generation` 必须等于槽，不相等视为损坏；同一类型的新旧 `schema_layout_id` 各自解码，其他类型的布局视为损坏；属性表拒绝用户直接 DML 和 `SHRINK SPACE`，行内更新变长后槽里的 RowID 不变；
 - 多 Label 的 32 bit 复用：类型名自动占用常用序号，创建顶点时字内必须包含类型名，可见顶点不能是 0；`CREATE LABEL ... COMMON` 才申请序号，255 表示非常用；外部集合按 `label_id` 保存完整成员，指纹碰撞要逐成员比较；旧集合在顶点、Undo 和快照都不再引用前不删除；`common_ordinal` 不复用、`0x80000000` 拒绝；Label 的 `HIDDEN`/`DROPPED` 与顶点类型相同；
 - `INLINE_TIME32`/`INLINE_TIME64` 的边界、时区、单位和不可变 Base；
 - 所有 INLINE 数字目标类型的现有 CAST 语义、REJECT 原子回滚和两位状态转换；
@@ -2857,8 +2971,19 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 | Directory Header按对齐空隙穿插字段 | 36B Header，删除 `directory_level` 和 `prev_page` | 第一期不是多层目录树；后继链从已发布根正向到达全部页面，减少拆分时要原子更新的链接 |
 | Directory `live_object_count` 使用32 bit、`flags` 使用16 bit | 两者分别缩为16 bit和8 bit | 32KB页面最多约1361个最小目录对象；页级标志只校验模式，未知保留位拒绝解析 |
 | `directory_version` 缩为16 bit | 目录页和邻接数据页都固定使用32 bit | 16 bit回绕会把旧目录页误认为当前目录，造成邻居重复、丢失或写入旧页面 |
-| 读目录时要求页面等于当前最新 `directory_version` | 期望版本取本次按 `switch_scn` 选中的根页 | 新链发布后，旧快照仍要沿旧版本读到旧邻居 |
-| 重分布尚未切换时，新边写入新分片 | 复制期间新边仍写旧根；切换事务补齐尾部并发布 `switch_scn` | 切换前的查询走旧根，提前写入新分片会丢边 |
+| 读目录时要求页面等于当前最新 `directory_version` | 期望版本取本次按查询 SCN 读到的根页 | 新链发布后，旧快照仍要沿旧版本读到旧邻居 |
+| 重分布尚未切换时，新边只写新分片 | 搬迁期间写入方同时写新旧两个结构；查询在切换前只读旧结构，切换后只读新结构 | 只写新分片时，切换前的查询会丢边 |
+| 迁移对象保存 `switch_scn`，查询用它选根 | 不保存切换 SCN；查询按读到的目录项或顶点槽的 CR 版本选结构 | 切换事务写页面时还没有提交 SCN |
+| 切换事务挡住新插入，再把尾部一次复制过去 | 旧项带 `COPIED` 标记；后台按页链扫描；切换不阻塞写入 | 没有现成的锁能挡住插入；EID 不单调，不能当进度；复制之后的删除和修改必须同步到新结构 |
+| `PACKED→EXTERNAL` 也写迁移对象 | 触发它的事务在一个事务内搬完并发布 | 对象不超过 2048B 且只有一个 ITL，不需要后台复制 |
+| 共用的位图、计数和顺序数组按旧值写 Undo | 私有字节保存旧值；共用结构记录操作，回滚时做相反的操作 | 按旧值恢复会抹掉同一页上其他事务的修改 |
+| 顺序数组的长度等于 `live_count`，删除时拿掉数组项 | 新增 `ordered_count`；删除只标记，回收时才拿掉 | 回滚删除要把 2 字节放回去，页上可能已经没有空间 |
+| 空闲目录的弹出和归还属于用户事务，占用 ITL | 只写 Redo 的独立原子操作，目录页 ITL 为 0 | 与现有堆表空闲页管理一致；一个长事务不再占住整条桶链 |
+| 创建边不检查端点，删除顶点只看快照里的边 | 建边写完邻接项后复查两端顶点槽；删除顶点先标槽再查邻接的当前版本 | 两个并发事务各自看不到对方时，会留下指向已删除顶点的边 |
+| 属性行的 RowID 可能陈旧，读后靠身份列识别 | RowID 在行存活期间不变；属性表不接受用户 DML 和收缩；身份不符只表示损坏 | 没有按 VID 或 EID 找回属性行的路径，RowID 一旦陈旧就无法修复 |
+| 目录页上的对象靠上下文区分 | Side Slot `flags` 高 4 位保存对象种类 | 目录项、小列表、分片数组和迁移对象可以在同一页，按边类型查找必须只看目录项 |
+| `SUPERNODE_SHARDED` 的根是单独的分片目录对象 | 根与 `EXTERNAL_DIRECTORY` 相同，都是独占目录链的第一页 | 出现第二种边时只加一条目录项并改 Mode，不搬数据 |
+| 两个方向的共享页共用四条空闲桶链 | OUT 用桶号 0–3，IN 用桶号 4–7 | 共享页不混方向，共用桶会让 OUT 的写入取到 IN 页 |
 | 超级节点不使用溢出页链 | 每个分片有自己的 `next_page` 链，分片之间并列 | 一个方向的边不再是一条链，每一片内部仍然是 |
 | 属性行的 `schema_layout_id` 必须等于槽 | 身份列必须等于槽；同一类型的新旧布局各自解码 | 新布局的值可以先写入属性行，规范槽暂时保持旧布局 |
 | 外部 Label Set 用成员位图判断非常用 Label | Cache 保存 `label_id` 集合；创建顶点时字内包含类型名 | 非常用 Label 的序号是 255，没有位可以测试；全 0 的字匹配不到类型 |
@@ -2889,14 +3014,14 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 6. OUT/IN各使用相同的12B Descriptor但独立Mode；目录按Edge Type路由，并选择DIRECT、PACKED、EXTERNAL或SHARDED。
 7. 用户通过 EDGE、OUT、IN INLINE PROPERTIES 控制三处属性副本。OUT 和 IN 各自保存一个排序键。有排序键的邻接数据页按槽号顺序数组扫描，比较使用编码类型的数值。布局编号在图内统一分配，并分别记录三类 Inline 宽度。
 8. 多 Label 复用 32 bit `label_set_id`：常用 Label 使用内联位图，其余组合使用按 `label_id` 保存完整成员的外部 Label Set。可见顶点包含类型名。顶点类型名自动占用常用序号；可选身份用 `CREATE LABEL`，只有它使用 `COMMON`。ID Namespace 保持不变。
-9. 超级节点按邻居哈希等方式分片。每个分片有自己的页链。重分布在 `switch_scn` 发布前把新边留在旧根，发布时补齐尾部。
+9. 超级节点按邻居哈希等方式分片。每个分片有自己的页链。分片和重分片期间写入方同时维护新旧两个结构，后台复制完成后切换，读和写都不停。
 10. 第一期单写多读，多写通过分区亲和扩展。
 11. 分区键变更默认重建；Placement 和 Preferred Instance 可在线调整。
 12. 向量能力先预留 Frontier 接口，不进入第一期存储关键路径。
 13. 第一期时间编码只提供显式 Base 的 `INLINE_TIME32`/`INLINE_TIME64`；数值使用通用 Inline CAST；Hash 使用 `HASH32_VERIFY` 并强制原值校验。
 14. Vertex、Edge 和 OUT/IN Inline 投影使用两位状态编码，严格区分 NULL、有效值和规范原值回读。
 15. Segment只使用Chunked Extent Map，超大或稀疏Segment可用Extent级Radix容器；坏页复用现有原位ABR，原位置永久不可写时使用存储层重映射或整Extent搬迁；所有Graph Page保存并反向校验公共身份。
-16. 固定Vertex/Edge Slot Page预留不可增长的ITL区域；Adjacency/Directory使用带generation和ITL的8B Side Slot。
+16. 固定Vertex/Edge Slot Page预留不可增长的ITL区域；Adjacency/Directory使用带generation和ITL的8B Side Slot。页上多个事务共用的位图、计数和顺序数组按操作回滚，不按旧值恢复。空闲目录的弹出和归还不属于用户事务。
 17. OUT Entry保存完整dst VID，IN Entry保存完整src VID；跨分区Frontier根据Entry中的VID分桶。
 18. Property Row复用普通PCR Heap表。`owner_id` 和 generation 必须等于槽。同一类型的新旧 Schema Layout 各自解码，不插入私有24B行前缀。
 19. 公共Graph Page Identity固定24B V1兼容前缀；Segment、Extent Map、Vertex、Edge和两类Adjacency页面在各自Header中独立管理8-bit Format Version与Header长度。
