@@ -26,6 +26,7 @@
 #define __KNL_GRAPH_REDO_H__
 
 #include "knl_log.h"
+#include "knl_undo.h"
 #include "knl_graph_persistent.h"
 
 #ifdef __cplusplus
@@ -47,10 +48,57 @@ typedef struct st_rd_graph_extent_publish {
     uint32 allocated_page_count;
 } rd_graph_extent_publish_t;
 
+typedef struct st_rd_graph_alloc_slot {
+    page_id_t page_id;
+    uint16 slot_id;
+    uint16 free_hint;
+    uint16 used_slots;
+    uint16 slot_size;
+    uint8 itl_id;
+    uint8 itl_count;
+    uint16 itl_bytes;
+    uint16 reserved;
+} rd_graph_alloc_slot_t;
+
+typedef struct st_rd_graph_undo_alloc {
+    page_id_t page_id;
+    uint16 slot_id;
+    uint16 free_hint;
+    uint16 used_slots;
+    uint16 slot_size;
+    uint16 reserved;
+} rd_graph_undo_alloc_t;
+
+typedef struct st_rd_graph_update_bytes {
+    page_id_t page_id;
+    uint16 offset;
+    uint16 size;
+} rd_graph_update_bytes_t;
+
+typedef struct st_undo_graph_alloc {
+    uint16 slot_id;
+    uint16 slot_size;
+    uint16 before_size;
+    uint16 reserved;
+} undo_graph_alloc_t;
+
+typedef struct st_undo_graph_update {
+    uint16 offset;
+    uint16 size;
+} undo_graph_update_t;
+
 void rd_graph_format_page(knl_session_t *session, log_entry_t *log);
 void print_graph_format_page(log_entry_t *log);
 void rd_graph_extent_publish(knl_session_t *session, log_entry_t *log);
 void print_graph_extent_publish(log_entry_t *log);
+void rd_graph_alloc_slot(knl_session_t *session, log_entry_t *log);
+void print_graph_alloc_slot(log_entry_t *log);
+void rd_graph_undo_alloc(knl_session_t *session, log_entry_t *log);
+void print_graph_undo_alloc(log_entry_t *log);
+void rd_graph_update_bytes(knl_session_t *session, log_entry_t *log);
+void print_graph_update_bytes(log_entry_t *log);
+void graph_undo_alloc_slot(knl_session_t *session, undo_row_t *row, undo_page_t *page, int32 slot);
+void graph_undo_update_bytes(knl_session_t *session, undo_row_t *row, undo_page_t *page, int32 slot);
 
 #ifdef __cplusplus
 }

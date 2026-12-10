@@ -24,6 +24,7 @@
  */
 #include "ddl_parser.h"
 #include "knl_graph_ddl.h"
+#include "knl_graph_vertex.h"
 #include "cm_lex.h"
 #include "cm_text.h"
 #include "cm_error.h"
@@ -589,14 +590,281 @@ status_t sql_parse_drop_edge_type(sql_stmt_t *stmt)
     return OG_SUCCESS;
 }
 
+static const char *graph_skip_space(const char *cursor, const char *end)
+{
+    while (cursor < end && (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == '\r')) {
+        cursor++;
+    }
+    return cursor;
+}
+
+static status_t graph_copy_span(char *dst, uint32 cap, const char *start, uint32 len)
+{
+    errno_t err;
+
+    if (start == NULL || len == 0 || len >= cap) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "graph pattern");
+        return OG_ERROR;
+    }
+    err = memcpy_s(dst, cap, start, len);
+    if (err != EOK) {
+        OG_THROW_ERROR(ERR_SYSTEM_CALL, err);
+        return OG_ERROR;
+    }
+    dst[len] = '\0';
+    return OG_SUCCESS;
+}
+
+static status_t graph_scan_pattern(const char *text, uint32 len, graph_ddl_def_t *def)
+{
+    const char *cursor = text;
+    const char *end = text + len;
+    const char *start;
+
+    cursor = graph_skip_space(cursor, end);
+    while (cursor < end && *cursor != ':' && *cursor != '{' && *cursor != ' ') {
+        cursor++;
+    }
+    cursor = graph_skip_space(cursor, end);
+    if (cursor >= end || *cursor != ':') {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "vertex label expected");
+        return OG_ERROR;
+    }
+    cursor = graph_skip_space(cursor + 1, end);
+    start = cursor;
+    while (cursor < end && *cursor != ' ' && *cursor != '{' && *cursor != '\n' && *cursor != '\r' && *cursor != '\t') {
+        cursor++;
+    }
+    OG_RETURN_IFERR(graph_copy_span(def->object_name, GRAPH_NAME_LEN, start, (uint32)(cursor - start)));
+    cursor = graph_skip_space(cursor, end);
+    if (cursor >= end || *cursor != '{') {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "vertex properties expected");
+        return OG_ERROR;
+    }
+    cursor++;
+    while (cursor < end) {
+        const char *name;
+        uint32 name_len;
+        char value[GRAPH_NAME_LEN];
+        cursor = graph_skip_space(cursor, end);
+        if (cursor < end && (*cursor == '}' || *cursor == '\0')) {
+            break;
+        }
+        name = cursor;
+        while (cursor < end && *cursor != ':' && *cursor != ' ' && *cursor != '}') {
+            cursor++;
+        }
+        name_len = (uint32)(cursor - name);
+        cursor = graph_skip_space(cursor, end);
+        if (cursor >= end || *cursor != ':') {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "property value expected");
+            return OG_ERROR;
+        }
+        cursor = graph_skip_space(cursor + 1, end);
+        if (cursor < end && (*cursor == '\'' || *cursor == '"')) {
+            char quote = *cursor;
+            cursor++;
+            start = cursor;
+            while (cursor < end && *cursor != quote) {
+                cursor++;
+            }
+            OG_RETURN_IFERR(graph_copy_span(value, sizeof(value), start, (uint32)(cursor - start)));
+            if (cursor < end && *cursor == quote) {
+                cursor++;
+            }
+        } else if (cursor < end && *cursor == '$') {
+            start = cursor;
+            cursor++;
+            while (cursor < end && ((*cursor >= 'A' && *cursor <= 'Z') || (*cursor >= 'a' && *cursor <= 'z') ||
+                (*cursor >= '0' && *cursor <= '9') || *cursor == '_')) {
+                cursor++;
+            }
+            OG_RETURN_IFERR(graph_copy_span(value, sizeof(value), start, (uint32)(cursor - start)));
+        } else {
+            start = cursor;
+            while (cursor < end && *cursor != ',' && *cursor != '}' && *cursor != ' ') {
+                cursor++;
+            }
+            OG_RETURN_IFERR(graph_copy_span(value, sizeof(value), start, (uint32)(cursor - start)));
+        }
+        if (def->prop_count >= GRAPH_MAX_PROPS) {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "too many vertex properties");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(graph_copy_span(def->props[def->prop_count].name, GRAPH_NAME_LEN, name, name_len));
+        OG_RETURN_IFERR(graph_copy_span(def->props[def->prop_count].value, GRAPH_NAME_LEN, value, (uint32)strlen(value)));
+        def->prop_count++;
+        cursor = graph_skip_space(cursor, end);
+        if (cursor < end && *cursor == ',') {
+            cursor++;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+static status_t graph_parse_return_prop(lex_t *lex, graph_ddl_def_t *def)
+{
+    word_t word;
+
+    for (;;) {
+        if (lex_fetch(lex, &word) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (word.type == WORD_TYPE_EOF) {
+            break;
+        }
+        if (word.text.len == 1 && word.text.str[0] == '.') {
+            if (lex_fetch(lex, &word) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            if (word.type != WORD_TYPE_EOF && def->return_prop[0] == '\0' && word.text.len > 0) {
+                OG_RETURN_IFERR(graph_copy_span(def->return_prop, GRAPH_NAME_LEN, word.text.str, word.text.len));
+            }
+            continue;
+        }
+        if (word.text.len > 2) {
+            uint32 i;
+            for (i = 0; i < word.text.len; i++) {
+                if (word.text.str[i] == '.') {
+                    uint32 start = i + 1;
+                    if (start < word.text.len && def->return_prop[0] == '\0') {
+                        OG_RETURN_IFERR(graph_copy_span(def->return_prop, GRAPH_NAME_LEN, word.text.str + start,
+                            word.text.len - start));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return OG_SUCCESS;
+}
+
+bool32 sql_graph_peek_bracket(sql_stmt_t *stmt)
+{
+    lex_t *lex = stmt->session->lex;
+    word_t word;
+    bool32 yes = OG_FALSE;
+
+    LEX_SAVE(lex);
+    if (lex_fetch(lex, &word) == OG_SUCCESS && word.type == WORD_TYPE_BRACKET) {
+        yes = OG_TRUE;
+    }
+    LEX_RESTORE(lex);
+    cm_reset_error();
+    return yes;
+}
+
+bool32 sql_graph_peek_vertex_io(sql_stmt_t *stmt)
+{
+    lex_t *lex = stmt->session->lex;
+    word_t word;
+    bool32 yes = OG_FALSE;
+
+    LEX_SAVE(lex);
+    if (lex_fetch(lex, &word) == OG_SUCCESS &&
+        (cm_text_str_equal_ins(&word.text.value, "BIND") || cm_text_str_equal_ins(&word.text.value, "LOAD") ||
+        cm_text_str_equal_ins(&word.text.value, "CHECK"))) {
+        yes = OG_TRUE;
+    }
+    LEX_RESTORE(lex);
+    cm_reset_error();
+    return yes;
+}
+
+status_t sql_parse_create_vertex_pattern(sql_stmt_t *stmt, word_t *word)
+{
+    graph_ddl_def_t *def = NULL;
+
+    OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
+    def->vertex_op = GRAPH_VERTEX_OP_CREATE;
+    OG_RETURN_IFERR(graph_scan_pattern(word->text.str, word->text.len, def));
+    OG_RETURN_IFERR(lex_expected_end(stmt->session->lex));
+    stmt->context->entry = def;
+    stmt->context->type = OGSQL_TYPE_GRAPH_VERTEX;
+    return OG_SUCCESS;
+}
+
+status_t sql_parse_match_vertex(sql_stmt_t *stmt)
+{
+    graph_ddl_def_t *def = NULL;
+    lex_t *lex = stmt->session->lex;
+    word_t word;
+    bool32 has_as = OG_FALSE;
+
+    OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
+    def->vertex_op = GRAPH_VERTEX_OP_MATCH;
+    OG_RETURN_IFERR(lex_fetch(lex, &word));
+    if (word.type != WORD_TYPE_BRACKET) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "vertex pattern expected");
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(graph_scan_pattern(word.text.str, word.text.len, def));
+    OG_RETURN_IFERR(lex_try_fetch(lex, "AS", &has_as));
+    if (has_as) {
+        OG_RETURN_IFERR(lex_expected_fetch_word(lex, "OF"));
+        OG_RETURN_IFERR(lex_expected_fetch_word(lex, "SCN"));
+        OG_RETURN_IFERR(lex_expected_fetch_uint64(lex, &def->as_of_scn));
+        def->as_of_set = 1;
+    }
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "RETURN"));
+    OG_RETURN_IFERR(graph_parse_return_prop(lex, def));
+    stmt->context->entry = def;
+    stmt->context->type = OGSQL_TYPE_GRAPH_VERTEX;
+    return OG_SUCCESS;
+}
+
+static status_t graph_parse_load(sql_stmt_t *stmt, uint32 op)
+{
+    graph_ddl_def_t *def = NULL;
+    lex_t *lex = stmt->session->lex;
+
+    OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
+    def->vertex_op = op;
+    OG_RETURN_IFERR(graph_fetch_name(lex, def->object_name, GRAPH_NAME_LEN));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "COUNT"));
+    OG_RETURN_IFERR(lex_expected_fetch_uint32(lex, &def->vertex_count));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "PREFIX"));
+    OG_RETURN_IFERR(graph_fetch_name(lex, def->external_id, GRAPH_NAME_LEN));
+    OG_RETURN_IFERR(lex_expected_end(lex));
+    stmt->context->entry = def;
+    stmt->context->type = OGSQL_TYPE_GRAPH_VERTEX;
+    return OG_SUCCESS;
+}
+
 status_t sql_parse_graph_io(sql_stmt_t *stmt)
 {
     graph_ddl_def_t *def = NULL;
     lex_t *lex = stmt->session->lex;
-    uint32 matched = 0;
+    word_t word;
     uint32 number = 0;
 
-    OG_RETURN_IFERR(lex_expected_fetch_1of2(lex, "WRITE", "READ", &matched));
+    OG_RETURN_IFERR(lex_expected_fetch(lex, &word));
+    if (cm_text_str_equal_ins(&word.text.value, "BIND")) {
+        OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
+        def->vertex_op = GRAPH_VERTEX_OP_BIND;
+        OG_RETURN_IFERR(graph_fetch_name(lex, def->bind_name, sizeof(def->bind_name)));
+        OG_RETURN_IFERR(lex_expected_fetch(lex, &word));
+        if ((word.text.len >= 2) && (word.text.str[0] == '\'' || word.text.str[0] == '"') &&
+            word.text.str[word.text.len - 1] == word.text.str[0]) {
+            OG_RETURN_IFERR(graph_copy_span(def->bind_value, GRAPH_NAME_LEN, word.text.str + 1, word.text.len - 2));
+        } else {
+            OG_RETURN_IFERR(graph_copy_word(&word, def->bind_value, GRAPH_NAME_LEN));
+        }
+        OG_RETURN_IFERR(lex_expected_end(lex));
+        stmt->context->entry = def;
+        stmt->context->type = OGSQL_TYPE_GRAPH_VERTEX;
+        return OG_SUCCESS;
+    }
+    if (cm_text_str_equal_ins(&word.text.value, "LOAD")) {
+        return graph_parse_load(stmt, GRAPH_VERTEX_OP_LOAD);
+    }
+    if (cm_text_str_equal_ins(&word.text.value, "CHECK")) {
+        return graph_parse_load(stmt, GRAPH_VERTEX_OP_CHECK);
+    }
+    if (!cm_text_str_equal_ins(&word.text.value, "WRITE") && !cm_text_str_equal_ins(&word.text.value, "READ")) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "graph command expected");
+        return OG_ERROR;
+    }
     OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
     OG_RETURN_IFERR(lex_expected_fetch_uint32(lex, &number));
     def->map_extent_no = number;
@@ -615,7 +883,8 @@ status_t sql_parse_graph_io(sql_stmt_t *stmt)
     def->map_kind = (uint8)number;
     OG_RETURN_IFERR(lex_expected_end(lex));
     stmt->context->entry = def;
-    stmt->context->type = (matched == 0) ? OGSQL_TYPE_GRAPH_WRITE : OGSQL_TYPE_GRAPH_READ;
+    stmt->context->type = cm_text_str_equal_ins(&word.text.value, "WRITE") ? OGSQL_TYPE_GRAPH_WRITE :
+        OGSQL_TYPE_GRAPH_READ;
     return OG_SUCCESS;
 }
 

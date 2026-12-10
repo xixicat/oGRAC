@@ -94,6 +94,10 @@ typedef enum en_undo_type {
     UNDO_CREATE_LOB = 53, /* < add hash partition */
     UNDO_LOB_TEMP_ALLOC_PAGE = 54,
     UNDO_LOB_TEMP_DELETE = 55,
+
+    /* graph vertex slot */
+    UNDO_GRAPH_ALLOC_SLOT = 56,
+    UNDO_GRAPH_UPDATE_BYTES = 57,
 } undo_type_t;
 
 #pragma pack(4)

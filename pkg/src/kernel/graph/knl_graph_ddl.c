@@ -532,6 +532,9 @@ static status_t graph_create_property_table(knl_session_t *session, graph_ddl_de
         return OG_ERROR;
     }
     *property_oid = table.desc.id;
+    knl_commit(session);
+    /* db_create_table leaves the dictionary entry unpublished. A later name lookup waits forever. */
+    dc_ready(session, table.desc.uid, table.desc.id);
     return OG_SUCCESS;
 }
 

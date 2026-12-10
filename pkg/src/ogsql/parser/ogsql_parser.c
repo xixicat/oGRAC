@@ -354,6 +354,9 @@ static lang_type_t sql_diag_lang_type_bison(sql_text_t *sql, word_t *leader_word
     if (leader_word->type == WORD_TYPE_EOF) {
         return LANG_INVALID;
     }
+    if (leader_word->text.str != NULL && cm_text_str_equal_ins(&leader_word->text.value, "MATCH")) {
+        return LANG_DDL;
+    }
 
     lang_type = sql_diag_direct_lang_type_bison(leader_word->id);
     if (lang_type != LANG_INVALID) {
@@ -685,6 +688,11 @@ lang_type_t sql_diag_lang_type(sql_stmt_t *stmt, sql_text_t *sql, word_t *leader
         USE_NATIVE_DATATYPE);
 
     OG_RETVALUE_IFTRUE((lex_fetch(stmt->session->lex, leader_word) != OG_SUCCESS), LANG_INVALID);
+
+    /* MATCH is not a keyword. The incoming word is uninitialized until lex_fetch. */
+    if (leader_word->text.str != NULL && cm_text_str_equal_ins(&leader_word->text.value, "MATCH")) {
+        return LANG_DDL;
+    }
 
     /* sql text enclosed by brackets must be select statement */
     if (leader_word->type == WORD_TYPE_BRACKET) {
