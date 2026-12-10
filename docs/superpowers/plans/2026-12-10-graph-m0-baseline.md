@@ -83,6 +83,15 @@ bash pkg/test/og_regress/do_all_test.sh
 
 2026-12-10 15:23（Asia/Shanghai）在这台机器上跑了 `sudo bash pkg/test/og_regress/do_all_test.sh`，耗时 3 分 7 秒，退出码 1。`regress_output/test_result.txt` 是 `Test Result: ERROR`。280 条 `:  OK`，8 条用例失败：`og_resource_manager`、`og_withas`、`bison_parser_1`、`bison_parser_2`、`bison_parser_dcl`、`bison_sys_param_all`、`bison_parser_ddl`、`og_nanvl_remainder_a`。脚本在 `pass_build` 为空时不重新编译，装的是已有的 `oGRAC-DATABASE-OPENEULER2203-64bit` 包，不是本分支刚编出的 `ogracd`。因此这 8 条失败是这台机器上现成安装包的结果，不能算成 M0 挪文件引入的回归，也不能算 M0 验收通过。
 
+同一套安装包上，这 8 条本来就会失败，不是图存储引入的：
+
+- 安装包是 `oGRAC-RUN-OPENEULER2203-64bit.tar.gz`，文件时间 2026-10-28 05:00（UTC）。`output/bin/ogsql` 的 BuildID 与包内 `ogsql` 相同（`8ccc82f3a0fa417902251e2cbf96f522671d50c9`），时间也是 2026-10-28。本分支 2026-12-10 07:02（UTC）编出的 `output/bin/ogracd` 没有被脚本装进去。M0 的内核改动不在这次安装里。
+- 包内 `libogcommon.so` 含有 `SQL CONTAINS:` 文本。`ogsql_regular_match_sensitive` 在非调试构建里会把口令语句改写成这段文本。上述 6 条 parser / resource 用例的差异只有这一处替换；期望文件仍是原始 SQL，而且本分支没有改这些用例、期望文件、`cm_util.c` 或 `ogsql`。
+- `og_withas` 是包内服务端返回的 `OG-00027`（Stack depth limit exceeded）。`og_nanvl_remainder_a` 是包内服务端打出 `-nan`，期望文件是 `nan`。两处都不是图页代码。
+- `git diff master...HEAD` 不涉及这 8 条用例、它们的期望输出、`pkg/src/common/cm_util.c` 和 `pkg/test/og_regress`。
+
+这 8 条留在回归记录里，不改测试，也不改设计。M0 仍未验收：回归没有对着本分支编出的 `ogracd` 跑过。
+
 ### Task 4: 参考答案
 
 仍按第 26.1 节。第一套用官方 `postgres/queries/` 的 SQL。第二套是 `pkg/test/ldbc_snb/ref/` 里的原型，先补上它现在缺失的结果输出，包括 IC14 的全部最短路。两套一致才写入 `pkg/test/ldbc_snb/golden/`。这一步完成前，M0 不算验收通过，不开始 M1 的生产代码。
