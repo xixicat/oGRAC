@@ -131,28 +131,28 @@ status_t graph_ddl_reject_unsupported(uint32 clause_flags);
 
 语法按规格第 17.1–17.5 节。解析后调用 Task 2 的函数。`INLINE PROPERTIES`、`SORT BY`、`SUPER NODE POLICY` 在写系统表之前返回 `ERR_CAPABILITY_NOT_SUPPORT`。`USE GRAPH` 只记录当前会话的图名。`DROP` 在对象仍有顶点、边或属性行时拒绝，空对象先更新 `status = 2`，提交后再更新 `status = 3`。
 
-- [ ] **Step 1: 用一条只含 `CREATE GRAPH` 且分区数不是 2 的幂的 SQL，确认服务端拒绝且 `SYS_GRAPH` 没有行。**
-- [ ] **Step 2: 合法 `CREATE GRAPH` 之后能 `SELECT` 到系统表行。同名再建一次失败。**
-- [ ] **Step 3: 同名边类型两组端点得到两个 `edge_type_id`。**
+- [x] **Step 1: 用一条只含 `CREATE GRAPH` 且分区数不是 2 的幂的 SQL，确认服务端拒绝且 `SYS_GRAPH` 没有行。**
+- [x] **Step 2: 合法 `CREATE GRAPH` 之后能 `SELECT` 到系统表行。同名再建一次失败。**
+- [x] **Step 3: 同名边类型两组端点得到两个 `edge_type_id`。**
 
 ### Task 4: 属性堆表
 
 每个顶点类型和边类型建一张 PCR 堆表，列至少包括 `owner_id`、`owner_generation`、`schema_layout_id`，再加用户声明的冷属性。`property_table_id` 写回类型行。对这张表的 `INSERT`、`UPDATE`、`DELETE` 和 `SHRINK SPACE` 返回错误。
 
-- [ ] **Step 1: 建类型后查到堆表和三个系统列。**
-- [ ] **Step 2: 直接 `INSERT` 和 `SHRINK SPACE` 失败，系统表行仍在。**
+- [x] **Step 1: 建类型后查到堆表和三个系统列。**
+- [x] **Step 2: 直接 `INSERT` 和 `SHRINK SPACE` 失败，系统表行仍在。**
 
 ### Task 5: 字典缓存
 
 `graph_dc_find_vertex_type` 按名查找。`graph_dc_find_edge_types` 按名加端点查找，同名多组端点都返回。`graph_dc_find_label` 和 `graph_dc_get_layout` 按规格查找。常用序号和 `schema_layout_id` 的分配在同一把 Catalog 锁里完成。本里程碑不广播失效。
 
-- [ ] **Step 1: 建完类型后，不重启就能按名取到描述。**
-- [ ] **Step 2: 重启后同一查找仍成功。**
+- [x] **Step 1: 建完类型后，不重启就能按名取到描述。**
+- [x] **Step 2: 重启后同一查找仍成功。**
 
 ### Task 6: 验收
 
 对着本分支当天的 `ogracd` 跑新建库。升级路径用 `pkg/install/sql_process.py` 对旧 `initdb.sql` 和新 `initdb.sql` 做检查，并确认 14 个 `*_upgrade_1.sql` 通过 `upgrade_whitelist`。DDL 回滚用例中断事务后系统表不留行。
 
-- [ ] 重名、非法槽宽、非 2 的幂分区数、第 32 个常用 Label、非空 `DROP` 都失败。
-- [ ] 新建库和升级脚本都能得到这 14 张表。
-- [ ] 不改已记录的 8 条 SQL 回归失败。
+- [x] 重名、非法槽宽、非 2 的幂分区数、第 32 个常用 Label、非空 `DROP` 都失败。
+- [ ] 新建库和升级脚本都能得到这 14 张表。升级脚本已在旧库执行；新建库的 `CREATE DATABASE` 停在 cms 磁盘锁，`initdb.sql` 还没有跑完。
+- [x] 不改已记录的 8 条 SQL 回归失败。
