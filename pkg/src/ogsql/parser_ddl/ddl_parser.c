@@ -377,6 +377,34 @@ status_t sql_parse_create(sql_stmt_t *stmt)
                 status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
             }
             break;
+        case KEY_WORD_GRAPH:
+            if (!g_instance->sql.use_bison_parser) {
+                status = sql_parse_create_graph(stmt);
+            } else {
+                status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
+            }
+            break;
+        case KEY_WORD_VERTEX:
+            if (!g_instance->sql.use_bison_parser) {
+                status = sql_parse_create_vertex_type(stmt);
+            } else {
+                status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
+            }
+            break;
+        case KEY_WORD_LABEL:
+            if (!g_instance->sql.use_bison_parser) {
+                status = sql_parse_create_label(stmt);
+            } else {
+                status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
+            }
+            break;
+        case KEY_WORD_EDGE:
+            if (!g_instance->sql.use_bison_parser) {
+                status = sql_parse_create_edge_type(stmt);
+            } else {
+                status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
+            }
+            break;
         case KEY_WORD_CTRLFILE:
             if (!g_instance->sql.use_bison_parser) {
                 status = sql_parse_create_ctrlfiles(stmt);
@@ -551,6 +579,14 @@ static status_t sql_parse_ddl_alter(sql_stmt_t *stmt)
         case KEY_WORD_TRIGGER:
             if (!g_instance->sql.use_bison_parser) {
                 status = sql_parse_alter_trigger(stmt);
+            } else {
+                status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
+            }
+            break;
+
+        case KEY_WORD_EDGE:
+            if (!g_instance->sql.use_bison_parser) {
+                status = sql_parse_alter_edge_type(stmt);
             } else {
                 status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
             }
@@ -736,6 +772,18 @@ status_t sql_parse_drop(sql_stmt_t *sql_stmt)
             break;
         case KEY_WORD_LIBRARY:
             status = sql_parse_drop_library(sql_stmt);
+            break;
+        case KEY_WORD_GRAPH:
+            status = sql_parse_drop_graph(sql_stmt);
+            break;
+        case KEY_WORD_VERTEX:
+            status = sql_parse_drop_vertex_type(sql_stmt);
+            break;
+        case KEY_WORD_LABEL:
+            status = sql_parse_drop_label(sql_stmt);
+            break;
+        case KEY_WORD_EDGE:
+            status = sql_parse_drop_edge_type(sql_stmt);
             break;
 
         default:
@@ -1062,6 +1110,13 @@ status_t sql_parse_ddl(sql_stmt_t *stmt, word_t *leader_word)
         case KEY_WORD_ANALYZE:
             if (!g_instance->sql.use_bison_parser) {
                 status = sql_parse_analyze(stmt);
+            } else {
+                status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
+            }
+            break;
+        case KEY_WORD_USE:
+            if (!g_instance->sql.use_bison_parser) {
+                status = sql_parse_use_graph(stmt);
             } else {
                 status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
             }

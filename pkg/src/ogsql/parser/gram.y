@@ -157,6 +157,17 @@ static status_t pl_bison_prepare_create_source(core_yyscan_t yyscanner, bool32 r
     name_with_owner *object_name, uint32 type, bool32 force, int source_offset);
 static status_t bison_parse_native_alter_table(core_yyscan_t yyscanner);
 static status_t bison_parse_native_alter_database(core_yyscan_t yyscanner);
+static status_t bison_rewind_graph(core_yyscan_t yyscanner, const char *first, const char *second);
+status_t sql_parse_create_graph(sql_stmt_t *stmt);
+status_t sql_parse_create_vertex_type(sql_stmt_t *stmt);
+status_t sql_parse_create_label(sql_stmt_t *stmt);
+status_t sql_parse_create_edge_type(sql_stmt_t *stmt);
+status_t sql_parse_drop_graph(sql_stmt_t *stmt);
+status_t sql_parse_drop_vertex_type(sql_stmt_t *stmt);
+status_t sql_parse_drop_label(sql_stmt_t *stmt);
+status_t sql_parse_drop_edge_type(sql_stmt_t *stmt);
+status_t sql_parse_use_graph(sql_stmt_t *stmt);
+status_t sql_parse_alter_edge_type(sql_stmt_t *stmt);
 static status_t bison_prepare_withas_factor(core_yyscan_t yyscanner, char *name, sql_withas_factor_t **factor);
 static status_t pl_bison_append_trigger_column(core_yyscan_t yyscanner, galist_t **columns, char *name,
     int name_offset, source_location_t loc);
@@ -282,6 +293,8 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
                UpdateStmt select_clause MergeStmt DropStmt merge_insert merge_when_insert_clause ReplaceStmt TruncateStmt
                FlashStmt CommentStmt AnalyzeStmt CreatedbStmt CreateUserStmt CreateRoleStmt CreateTenantStmt AlterUserStmt AlterTenantStmt AlterIndexStmt CreateTablespaceStmt
                CreateIndexStmt CreateIndexClusterStmt CreateSequenceStmt CreateViewStmt CreateSynonymStmt CreateProfileStmt CreateDirectoryStmt
+               CreateGraphStmt CreateVertexTypeStmt CreateLabelStmt CreateEdgeTypeStmt UseGraphStmt
+               DropGraphStmt DropVertexTypeStmt DropLabelStmt DropEdgeTypeStmt AlterEdgeTypeStmt
                CreateLibraryStmt CreateCtrlfileStmt CreateTableStmt opt_as_select CreateProcedureStmt CreateFunctionStmt
                CreatePackageStmt CreateTypeStmt CreateTriggerStmt compileFunctionSource compileProcedureSource compileStoredBodySource
                GrantStmt RevokeStmt PurgeStmt AlterTableStmt AlterDatabaseStmt AlterSequenceStmt AlterTablespaceStmt
@@ -452,7 +465,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
 /* PGXC_END */
     DROP DUPLICATE DISCONNECT DUMP DUMPFILE
 
-    EACH ELASTIC ELSE EMPTY ENABLE_P ENCLOSED ENCODING ENCRYPTED ENCRYPTED_VALUE ENCRYPTION ENCRYPTION_TYPE END_P ENDS ENTRY ENFORCED ENUM_P ERROR_P ERRORS ESCAPE EOL ESCAPING ESTIMATE EXEMPT EVENT EVENTS EVERY EXCEPT EXCHANGE
+    EACH EDGE ELASTIC ELSE EMPTY ENABLE_P ENCLOSED ENCODING ENCRYPTED ENCRYPTED_VALUE ENCRYPTION ENCRYPTION_TYPE END_P ENDS ENTRY ENFORCED ENUM_P ERROR_P ERRORS ESCAPE EOL ESCAPING ESTIMATE EXEMPT EVENT EVENTS EVERY EXCEPT EXCHANGE
     EXCLUDE EXCLUDED EXCLUDING EXCLUSIVE EXEC EXECUTE EXISTS EXPIRE EXPIRED_P EXPLAIN
     EXTENSION EXTENT EXTENTS EXTERNAL EXTRACT ESCAPED
 
@@ -460,7 +473,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     FEATURES // DB4AI
     FREEZE FROM FULL FUNCTION FUNCTIONS
 
-    GENERATED GET GLOBAL GRANT GRANTED GREATEST GROUP_P GROUP_CONCAT GROUPING_P GROUPPARENT
+    GENERATED GET GLOBAL GRANT GRANTED GRAPH GREATEST GROUP_P GROUP_CONCAT GROUPING_P GROUPPARENT
 
     HANDLER HASH HAVING HBA HDFSDIRECTORY HEADER_P HOLD HOUR_P HOUR_MINUTE_P HOUR_SECOND_P
 
@@ -521,7 +534,7 @@ typedef struct st_pl_bison_language_def pl_bison_language_def_t;
     UNTIL UNUSABLE UPDATE USEEOF USER USING
 
     VACUUM VALID VALIDATE VALIDATION VALIDATOR VALUE_P VALUES VARCHAR VARCHAR2 VARIABLES VARIADIC VARRAY VARYING VCGROUP
-    VERBOSE VERIFY VERSION_P VIEW VISIBLE VOLATILE
+    VERBOSE VERIFY VERSION_P VERTEX VIEW VISIBLE VOLATILE
 
     WAIT WARNINGS WEAK WHEN WHERE WHILE_P WHITESPACE_P WINDOW WITH WITHIN WITHOUT WORK WORKLOAD WRAPPER WRITE
 
@@ -699,6 +712,16 @@ stmtmulti:
         | CreateSynonymStmt
         | CreateProfileStmt
         | CreateDirectoryStmt
+        | CreateGraphStmt
+        | CreateVertexTypeStmt
+        | CreateLabelStmt
+        | CreateEdgeTypeStmt
+        | UseGraphStmt
+        | DropGraphStmt
+        | DropVertexTypeStmt
+        | DropLabelStmt
+        | DropEdgeTypeStmt
+        | AlterEdgeTypeStmt
         | CreateLibraryStmt
         | CreateCtrlfileStmt
         | CreateTableStmt
@@ -12056,6 +12079,125 @@ grant_objtype:
             | LIBRARY       { $$ = OBJ_TYPE_LIBRARY; }
         ;
 
+CreateGraphStmt:
+            CREATE GRAPH ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "CREATE", "GRAPH") != OG_SUCCESS ||
+                        sql_parse_create_graph(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+CreateVertexTypeStmt:
+            CREATE VERTEX ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "CREATE", "VERTEX") != OG_SUCCESS ||
+                        sql_parse_create_vertex_type(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+CreateLabelStmt:
+            CREATE LABEL ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "CREATE", "LABEL") != OG_SUCCESS ||
+                        sql_parse_create_label(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+CreateEdgeTypeStmt:
+            CREATE EDGE ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "CREATE", "EDGE") != OG_SUCCESS ||
+                        sql_parse_create_edge_type(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+UseGraphStmt:
+            USE_P ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "USE", NULL) != OG_SUCCESS ||
+                        sql_parse_use_graph(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+DropGraphStmt:
+            DROP GRAPH ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "DROP", "GRAPH") != OG_SUCCESS ||
+                        sql_parse_drop_graph(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+DropVertexTypeStmt:
+            DROP VERTEX ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "DROP", "VERTEX") != OG_SUCCESS ||
+                        sql_parse_drop_vertex_type(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+DropLabelStmt:
+            DROP LABEL ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "DROP", "LABEL") != OG_SUCCESS ||
+                        sql_parse_drop_label(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+DropEdgeTypeStmt:
+            DROP EDGE ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (bison_rewind_graph(yyscanner, "DROP", "EDGE") != OG_SUCCESS ||
+                        sql_parse_drop_edge_type(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = stmt->context->entry;
+                }
+        ;
+
+AlterEdgeTypeStmt:
+            ALTER EDGE ddl_passthrough_tail
+                {
+                    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+                    if (sql_parse_alter_edge_type(stmt) != OG_SUCCESS) {
+                        YYABORT;
+                    }
+                    $$ = NULL;
+                }
+        ;
+
 CreateDirectoryStmt:
             CREATE opt_or_replace DIRECTORY ColId AS SCONST
                 {
@@ -18000,6 +18142,26 @@ static status_t bison_create_delete_object(sql_stmt_t *stmt, sql_table_t *table,
     object->alias = table->alias;
     object->table = table;
     *delete_obj = object;
+    return OG_SUCCESS;
+}
+
+static status_t bison_rewind_graph(core_yyscan_t yyscanner, const char *first, const char *second)
+{
+    sql_stmt_t *stmt = og_yyget_extra(yyscanner)->core_yy_extra.stmt;
+    lex_t *lex = stmt->session->lex;
+
+    if (!stmt->parser_text_valid) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "invalid bison graph statement text");
+        return OG_ERROR;
+    }
+    lex_init_for_native_type(lex, &stmt->parser_text, &stmt->session->curr_user, stmt->session->call_version,
+        USE_NATIVE_DATATYPE);
+    if (first != NULL) {
+        OG_RETURN_IFERR(lex_expected_fetch_word(lex, first));
+    }
+    if (second != NULL) {
+        OG_RETURN_IFERR(lex_expected_fetch_word(lex, second));
+    }
     return OG_SUCCESS;
 }
 

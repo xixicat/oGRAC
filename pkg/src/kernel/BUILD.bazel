@@ -28,6 +28,8 @@ cc_library (
         "buffer/knl_page.c",
         "graph/knl_graph_abi_check.c",
         "graph/knl_graph_catalog.c",
+        "graph/knl_graph_dc.c",
+        "graph/knl_graph_ddl.c",
         "graph/knl_graph_def.c",
         "graph/knl_graph_id.c",
         "graph/knl_graph_layout.c",

@@ -92,6 +92,7 @@ static const sql_bison_diag_keyword_t g_sql_bison_diag_keywords[] = {
     { "transaction", KEY_WORD_TRANSACTION },
     { "truncate", KEY_WORD_TRUNCATE },
     { "update", KEY_WORD_UPDATE },
+    { "use", KEY_WORD_USE },
     { "validate", KEY_WORD_VALIDATE },
     { "with", KEY_WORD_WITH },
 };
@@ -306,6 +307,7 @@ static bool32 sql_diag_is_ddl_bison(key_wid_t word_id)
         case KEY_WORD_GRANT:
         case KEY_WORD_REVOKE:
         case KEY_WORD_ANALYZE:
+        case KEY_WORD_USE:
             return OG_TRUE;
         default:
             return OG_FALSE;
@@ -723,6 +725,7 @@ lang_type_t sql_diag_lang_type(sql_stmt_t *stmt, sql_text_t *sql, word_t *leader
         case KEY_WORD_GRANT:
         case KEY_WORD_REVOKE:
         case KEY_WORD_ANALYZE:
+        case KEY_WORD_USE:
             return LANG_DDL;
         case KEY_WORD_ALTER:
             return sql_diag_alter_type(stmt);

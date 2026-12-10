@@ -37,6 +37,8 @@
 #include "knl_syncpoint.h"
 #endif /* DB_DEBUG_VERSION */
 #include "ddl_executor.h"
+#include "knl_graph_ddl.h"
+#include "knl_graph_dc.h"
 #if defined(_DEBUG) || defined(DEBUG) || defined(DB_DEBUG_VERSION)
 #include "var_inc.h"
 #endif
@@ -646,6 +648,16 @@ static status_t sql_execute_alter_table(sql_stmt_t *ogsql_stmt)
     bool32 alter_local_table = OG_TRUE;
 
     if (def->action == ALTABLE_SHRINK) {
+        knl_dictionary_t shrink_dc;
+        if (knl_open_dc(&ogsql_stmt->session->knl_session, &def->user, &def->name, &shrink_dc) == OG_SUCCESS) {
+            status = graph_reject_property_table_dml(&ogsql_stmt->session->knl_session, &shrink_dc);
+            knl_close_dc(&shrink_dc);
+            if (status != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+        } else {
+            cm_reset_error();
+        }
         return knl_alter_table_shrink(&ogsql_stmt->session->knl_session, ogsql_stmt, def);
     }
     sql_table_entry_t *table = (sql_table_entry_t *)cm_galist_get(ogsql_stmt->context->tables, 0);
@@ -932,6 +944,27 @@ static status_t sql_execute_revoke(sql_stmt_t *ogsql_stmt)
     return knl_exec_revoke_privs(&ogsql_stmt->session->knl_session, def);
 }
 
+static status_t sql_execute_graph_ddl(sql_stmt_t *ogsql_stmt, status_t (*fn)(knl_handle_t, graph_ddl_def_t *))
+{
+    return fn(&ogsql_stmt->session->knl_session, (graph_ddl_def_t *)ogsql_stmt->context->entry);
+}
+
+static status_t sql_execute_use_graph(sql_stmt_t *ogsql_stmt)
+{
+    graph_ddl_def_t *def = (graph_ddl_def_t *)ogsql_stmt->context->entry;
+    uint32 graph_id = 0;
+    errno_t err;
+
+    OG_RETURN_IFERR(knl_use_graph(&ogsql_stmt->session->knl_session, def, &graph_id));
+    err = strcpy_s(ogsql_stmt->session->curr_graph, sizeof(ogsql_stmt->session->curr_graph), def->graph_name);
+    if (err != EOK) {
+        OG_THROW_ERROR(ERR_SYSTEM_CALL, err);
+        return OG_ERROR;
+    }
+    ogsql_stmt->session->curr_graph_id = graph_id;
+    return OG_SUCCESS;
+}
+
 status_t sql_execute_ddl(sql_stmt_t *ogsql_stmt)
 {
     status_t status;
@@ -1007,6 +1040,18 @@ status_t sql_execute_ddl(sql_stmt_t *ogsql_stmt)
         case OGSQL_TYPE_CREATE_DIRECTORY:
             status = sql_execute_create_directory(ogsql_stmt);
             break;
+        case OGSQL_TYPE_CREATE_GRAPH:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_create_graph);
+            break;
+        case OGSQL_TYPE_CREATE_VERTEX_TYPE:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_create_vertex_type);
+            break;
+        case OGSQL_TYPE_CREATE_GRAPH_LABEL:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_create_label);
+            break;
+        case OGSQL_TYPE_CREATE_EDGE_TYPE:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_create_edge_type);
+            break;
         case OGSQL_TYPE_CREATE_CTRLFILE:
             status = sql_execute_create_ctrlfile(ogsql_stmt);
             break;
@@ -1042,6 +1087,21 @@ status_t sql_execute_ddl(sql_stmt_t *ogsql_stmt)
             break;
         case OGSQL_TYPE_DROP_DIRECTORY:
             status = sql_execute_drop_directory(ogsql_stmt);
+            break;
+        case OGSQL_TYPE_DROP_GRAPH:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_drop_graph);
+            break;
+        case OGSQL_TYPE_DROP_VERTEX_TYPE:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_drop_vertex_type);
+            break;
+        case OGSQL_TYPE_DROP_GRAPH_LABEL:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_drop_label);
+            break;
+        case OGSQL_TYPE_DROP_EDGE_TYPE:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_drop_edge_type);
+            break;
+        case OGSQL_TYPE_USE_GRAPH:
+            status = sql_execute_use_graph(ogsql_stmt);
             break;
         case OGSQL_TYPE_DROP_LIBRARY:
             status = sql_execute_drop_library(ogsql_stmt);
