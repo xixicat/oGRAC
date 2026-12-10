@@ -37,6 +37,8 @@ extern "C" {
 #define GRAPH_VERTEX_OP_BIND 3u
 #define GRAPH_VERTEX_OP_LOAD 4u
 #define GRAPH_VERTEX_OP_CHECK 5u
+#define GRAPH_VERTEX_OP_CREATE_EDGE 6u
+#define GRAPH_VERTEX_OP_MATCH_EDGE 7u
 #define GRAPH_INDEX_KIND_IDMAP 1u
 #define GRAPH_INDEX_KIND_LABEL 2u
 
@@ -64,6 +66,7 @@ status_t graph_get_vertex(knl_handle_t session, const char *graph_name, graph_vi
     const char *return_prop, graph_vertex_view_t *view);
 status_t graph_vertex_locate(knl_handle_t session, graph_ddl_def_t *def, graph_vid_t *vid, graph_vertex_view_t *view);
 status_t knl_graph_vertex_exec(knl_handle_t session, graph_ddl_def_t *def);
+status_t graph_bind_get(uint32 sid, const char *name, char *value, uint32 cap);
 
 #ifdef __cplusplus
 }

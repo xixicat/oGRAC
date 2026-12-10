@@ -76,6 +76,9 @@ typedef struct st_graph_ddl_def {
     uint32 vertex_count;
     uint64 as_of_scn;
     uint8 as_of_set;
+    char src_key[GRAPH_NAME_LEN];
+    char dst_key[GRAPH_NAME_LEN];
+    uint8 edge_dir;
 } graph_ddl_def_t;
 
 status_t knl_create_graph(knl_handle_t session, graph_ddl_def_t *def);

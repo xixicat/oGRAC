@@ -23,6 +23,7 @@
  * -------------------------------------------------------------------------
  */
 #include "knl_graph_vertex.h"
+#include "knl_graph_edge.h"
 
 #include "knl_graph_segment_internal.h"
 #include "knl_graph_redo.h"
@@ -179,7 +180,7 @@ static status_t graph_bind_put(uint32 sid, const char *name, const char *value)
     return OG_SUCCESS;
 }
 
-static status_t graph_bind_get(uint32 sid, const char *name, char *value, uint32 cap)
+status_t graph_bind_get(uint32 sid, const char *name, char *value, uint32 cap)
 {
     uint32 i;
 
@@ -1834,6 +1835,9 @@ status_t knl_graph_vertex_exec(knl_handle_t handle, graph_ddl_def_t *def)
     }
     if (def->vertex_op == GRAPH_VERTEX_OP_CHECK) {
         return graph_exec_load(session, def, 1);
+    }
+    if (def->vertex_op == GRAPH_VERTEX_OP_CREATE_EDGE || def->vertex_op == GRAPH_VERTEX_OP_MATCH_EDGE) {
+        return knl_graph_edge_exec(session, def);
     }
     OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph vertex op");
     return OG_ERROR;
