@@ -79,4 +79,18 @@
 - [x] **Step 2: 重放函数把记录拷到当前页页头之后。** 格式化页加入必须重放的名单。DTC 分析能从格式化记录读出页号。
 - [x] **Step 3: 编译 `knl_graph_redo.c` 和 `knl_graph_extent_test`。** 测试通过后再提交。
 
+### Task 5: 在本分支 ogracd 上登记 Segment 并做崩溃恢复
+
+**Files:**
+- Create: `pkg/src/kernel/graph/knl_graph_segment.c`
+- Modify: `pkg/src/kernel/graph/knl_graph_redo.h`、`knl_graph_redo.c`
+- Modify: 手写解析器、执行器和权限表，增加 `GRAPH WRITE` / `GRAPH READ`
+
+内存里的 `graph_extent_recover` 和 redo 编号 200、201 不重做。格式化记录改为携带页类型和页体，重放时 `page_init` 后写到页头之后。发布记录只改 Segment Head 的根引用和两个计数。`page_id` 仍是记录的第一个字段。
+
+- [x] **Step 1: 第一次 `GRAPH WRITE 0` 提交后，`SYS_GRAPH_SEGMENT` 有对应行，入口页是表空间分配出来的。** `g_m3` 的顶点段行是 graph 2、partition 0、kind 1、segment 1、tablespace 0、file 0、page 29930。Extent 0 的 8 页解析到 file 0 page 30074 起。
+- [x] **Step 2: 在“新页 redo 已刷盘、根引用还没发布”时 `_exit`。重启后旧映射仍能逐页解析，新 Extent 不在。** `GRAPH_CRASH_POINT=format` 写 Extent 256 后进程退出。重启后逻辑页 0 和 7 仍是 30074、30081，逻辑页 32768 不在。
+- [x] **Step 3: 在“根引用已发布、事务还没提交”时 `_exit`。重启后只能看到完整的旧映射或完整的新映射。** `GRAPH_CRASH_POINT=publish` 之后重启看到完整的新映射：根层级 1，Extent 0 的 8 页和 Extent 256 的 8 页都能解析，下一页 32776 不在。
+- [x] **Step 4: 需要第二层基数时提交并重启，两个 Extent 的每一页都能解析。** 再正常重启一次，16 页仍解析到同一组物理页，层级仍是 1。
+
 整区搬迁、ABR 身份和集群守卫广播不在本计划里。

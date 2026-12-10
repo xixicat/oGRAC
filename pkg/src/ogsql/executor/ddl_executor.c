@@ -1103,6 +1103,12 @@ status_t sql_execute_ddl(sql_stmt_t *ogsql_stmt)
         case OGSQL_TYPE_USE_GRAPH:
             status = sql_execute_use_graph(ogsql_stmt);
             break;
+        case OGSQL_TYPE_GRAPH_WRITE:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_graph_write_extent);
+            break;
+        case OGSQL_TYPE_GRAPH_READ:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_graph_read_page);
+            break;
         case OGSQL_TYPE_DROP_LIBRARY:
             status = sql_execute_drop_library(ogsql_stmt);
             break;

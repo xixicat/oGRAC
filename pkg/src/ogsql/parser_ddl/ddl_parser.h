@@ -70,6 +70,7 @@ status_t sql_parse_drop_vertex_type(sql_stmt_t *stmt);
 status_t sql_parse_drop_label(sql_stmt_t *stmt);
 status_t sql_parse_drop_edge_type(sql_stmt_t *stmt);
 status_t sql_parse_use_graph(sql_stmt_t *stmt);
+status_t sql_parse_graph_io(sql_stmt_t *stmt);
 status_t sql_parse_alter_edge_type(sql_stmt_t *stmt);
 status_t sql_parse_create_library(sql_stmt_t *stmt, bool32 is_replace);
 status_t sql_parse_drop_library(sql_stmt_t *stmt);

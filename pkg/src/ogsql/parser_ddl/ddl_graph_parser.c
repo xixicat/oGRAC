@@ -589,6 +589,36 @@ status_t sql_parse_drop_edge_type(sql_stmt_t *stmt)
     return OG_SUCCESS;
 }
 
+status_t sql_parse_graph_io(sql_stmt_t *stmt)
+{
+    graph_ddl_def_t *def = NULL;
+    lex_t *lex = stmt->session->lex;
+    uint32 matched = 0;
+    uint32 number = 0;
+
+    OG_RETURN_IFERR(lex_expected_fetch_1of2(lex, "WRITE", "READ", &matched));
+    OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
+    OG_RETURN_IFERR(lex_expected_fetch_uint32(lex, &number));
+    def->map_extent_no = number;
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "IN"));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "GRAPH"));
+    OG_RETURN_IFERR(graph_fetch_name(lex, def->graph_name, GRAPH_NAME_LEN));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "PARTITION"));
+    OG_RETURN_IFERR(lex_expected_fetch_uint32(lex, &number));
+    def->map_partition = number;
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "KIND"));
+    OG_RETURN_IFERR(lex_expected_fetch_uint32(lex, &number));
+    if (number > 0xFF) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "segment kind");
+        return OG_ERROR;
+    }
+    def->map_kind = (uint8)number;
+    OG_RETURN_IFERR(lex_expected_end(lex));
+    stmt->context->entry = def;
+    stmt->context->type = (matched == 0) ? OGSQL_TYPE_GRAPH_WRITE : OGSQL_TYPE_GRAPH_READ;
+    return OG_SUCCESS;
+}
+
 status_t sql_parse_use_graph(sql_stmt_t *stmt)
 {
     graph_ddl_def_t *def = NULL;
