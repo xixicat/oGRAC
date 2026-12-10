@@ -8,7 +8,7 @@
 
 **Tech Stack:** C99，gcc 13.3（本机 `/opt/ograc-build-bin/gcc`），CMake 3.28 与 Bazel 源文件清单并存，bison/flex（现有 `pkg/src/ogsql/parser/gram.y`、`scan.l` 同款工具链），gtest + mockcpp（`knl_test`），`pkg/test/og_regress` SQL 回归。
 
-规格：`docs/superpowers/specs/2026-10-25-distributed-graph-storage-design.md`，下文写作「规格 §N」。
+规格：`docs/superpowers/specs/2026-10-25-distributed-graph-storage-design.md`，下文写作「规格 §N」。本计划已写入该文档第 26 节。两者不一致时以设计文档为准。
 
 ## Global Constraints
 
@@ -91,17 +91,17 @@
 
 `coalesce`、`toInteger` 和普通聚合是标量或聚合函数，不算扩展，放在 M10。
 
-默认：把这些列为第一期的「LDBC 扩展」，放在 M11，并在规格 §17.6、§22 补一段说明。查询文本尽量用官方 Cypher 原文；确实需要改写的用例在 M12 的详细计划里逐条列出原文、改写和等价理由。
+这些特性已写入规格 §17.6 和 §22，放在 M11。查询文本尽量用官方 Cypher 原文；确实需要改写的用例在 M12 的详细计划里逐条列出原文、改写和等价理由。
 
 **D3 参考答案从哪里来。** 默认：用官方仓库 `postgres/queries/` 的参考 SQL 在 DuckDB 或 PostgreSQL 上跑同一份数据作为第一套参考；移出内核的原型修正后作为第二套。两套一致才写入 golden，不一致的逐条查清。LDBC 官方流程是由参考实现生成 `validation_params` 再交给 driver 校验；接官方 Java driver 放在 M12 的可选任务。
 
-**D4 一个边类型名对应多组端点。** 规格的 `SYS_GRAPH_EDGE_TYPE` 每行只有一对 `src_vertex_type_id`、`dst_vertex_type_id`。LDBC 的 `IS_LOCATED_IN` 有 Person→Place、Message→Place、Organisation→Place 三组，`HAS_TAG` 有 Forum→Tag、Message→Tag 两组。默认：允许同名边类型按端点对各占一个 `edge_type_id`，`(graph_id, name, src_vertex_type_id, dst_vertex_type_id)` 唯一；Cypher 绑定时把 `[:IS_LOCATED_IN]` 解析成与两端类型相容的那组 `edge_type_id`。存储格式不变。需要在规格 §17.4、§17.7 补一句。
+**D4 一个边类型名对应多组端点。** 规格的 `SYS_GRAPH_EDGE_TYPE` 每行只有一对 `src_vertex_type_id`、`dst_vertex_type_id`。LDBC 的 `IS_LOCATED_IN` 有 Person→Place、Message→Place、Organisation→Place 三组，`HAS_TAG` 有 Forum→Tag、Message→Tag 两组。同名边类型按端点对各占一个 `edge_type_id`，`(graph_id, name, src_vertex_type_id, dst_vertex_type_id)` 唯一；Cypher 绑定时把 `[:IS_LOCATED_IN]` 解析成与两端类型相容的那组 `edge_type_id`。存储格式不变。已写入规格 §17.4、§17.7。
 
 **D5 Post/Comment、City/Country/Continent、University/Company 的建模。** 规格的 `CREATE LABEL` 只能挂在一个顶点类型上，不能跨类型。默认：顶点类型取 `Person`、`Forum`、`Message`、`Place`、`Organisation`、`Tag`、`TagClass` 七个，`Post`/`Comment`、`City`/`Country`/`Continent`、`University`/`Company` 作为 `COMMON` Label，共占 14 个常用序号（上限 31）。初始数据里 post 与 comment 的 id 不重叠（5924 与 2218，交集 0，本次核对），Place 与 Organisation 的 id 重叠 1460 个，所以每个顶点类型各用一个 ID Namespace。更新流里新增消息的 id 是否仍不重叠，留给 M12 的第一个任务核对。官方更新语句写的是 `(p:Post:Message {...})`，绑定时要把其中的 `Message` 认作顶点类型、`Post` 认作 Label。
 
-**D6 多值属性。** `Person.email`、`Person.speaks` 是列表，规格没有列表类型。默认：存成一列分隔字符串（或 JSON），在 `RETURN` 时由查询函数拆成列表。
+**D6 多值属性。** `Person.email`、`Person.speaks` 是列表。第一期不增加列表类型，存成一列分隔字符串或 JSON，在 `RETURN` 时再拆成列表。已写入规格 §17.2。
 
-**D7 查询怎样指定图。** 规格没有定义 Cypher 语句作用于哪张图。默认：增加会话语句 `USE GRAPH <name>`，与 `SET GRAPH READ CONSISTENCY` 并列，写入规格 §17.6。
+**D7 查询怎样指定图。** 会话语句 `USE GRAPH <name>` 与 `SET GRAPH READ CONSISTENCY` 并列。已写入规格 §17.6。未执行 `USE GRAPH` 就提交 Cypher 时返回明确错误。
 
 **D8 先后顺序。** LDBC 测试图的最大度数远低于 100000，没有删除操作，单节点即可运行，所以 M7（Inline 属性）、M8（删除与回收）、M9（超级节点）、M13（集群）、M14（运维）不在跑通 LDBC 的必经路径上。默认：先走 M0–M6、M10–M12 拿到真实的端到端结果，再补齐 M7–M9、M13、M14。代价是 M7 落地时要给已有执行器加 Inline 过滤下推。为了不改盘上格式，M1 一次定义全部持久化结构，M2 的 DDL 在 M7 之前对 `INLINE PROPERTIES`、`SORT BY` 子句报「暂不支持」。
 
@@ -359,7 +359,7 @@ M7–M9 只依赖 M6，可以与 M10–M12 并行推进；M13 依赖 M3–M9 全
 
 ### M11 LDBC 所需的 Cypher 扩展（超出规格 §17.6）
 
-**范围** `WITH` 管道（含中间的聚合、`ORDER BY`、`LIMIT`）；`OPTIONAL MATCH`；`UNWIND`；`collect`、`head`、`size`、`CASE`；列表类型、列表下标、列表推导、模式推导、`reduce`；模式谓词；`*0..`、`*` 无上界变长路径（按边去重，防环）和并列边类型 `[:A|B*0..]`；`shortestPath`、`allShortestPaths`（双向 BFS）；`nodes()`、`relationships()`、`length()`、`startNode()`、`endNode()`；时间函数 `datetime({epochMillis: ...})` 及 `.month`、`.day`；一条 `CREATE` 同时建顶点和边、顶点带多个 Label；多值属性拆分（D6）；同名边类型的多端点解析（D4）。同步修改规格 §17.6 和 §22。
+**范围** `WITH` 管道（含中间的聚合、`ORDER BY`、`LIMIT`）；`OPTIONAL MATCH`；`UNWIND`；`collect`、`head`、`size`、`CASE`；列表类型、列表下标、列表推导、模式推导、`reduce`；模式谓词；`*0..`、`*` 无上界变长路径（按边去重，防环）和并列边类型 `[:A|B*0..]`；`shortestPath`、`allShortestPaths`（双向 BFS）；`nodes()`、`relationships()`、`length()`、`startNode()`、`endNode()`；时间函数 `datetime({epochMillis: ...})` 及 `.month`、`.day`；一条 `CREATE` 同时建顶点和边、顶点带多个 Label；多值属性拆分（D6）；同名边类型的多端点解析（D4）。范围以规格 §17.6 为准。
 
 **测试** 每个特性一组 og_regress 用例，期望值用手工可验证的小图。
 
@@ -448,7 +448,7 @@ M7–M9 只依赖 M6，可以与 M10–M12 并行推进；M13 依赖 M3–M9 全
 | §22 分期 | 第一期全部列项都有里程碑；第二期不在本计划 |
 | §23 测试清单 | 各里程碑，M14 逐条对账 |
 
-本计划新增、规格没有的内容：D2（M11 的 Cypher 扩展）、D4、D6、D7。这四处需要回写规格。
+D2、D4、D6、D7 已写入设计文档第 17、22、24、25、26 节。
 
 ## 8. 主要风险
 
