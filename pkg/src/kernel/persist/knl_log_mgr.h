@@ -371,6 +371,12 @@ static log_manager_t g_lmgrs[] = {
       format_page_must_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
     { RD_GRAPH_EXTENT_PUBLISH, "graph_extent_publish", rd_graph_extent_publish, print_graph_extent_publish,
       rbp_aly_safe_entry, punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_ALLOC_SLOT, "graph_alloc_slot", rd_graph_alloc_slot, print_graph_alloc_slot, rbp_aly_safe_entry,
+      punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_UNDO_ALLOC, "graph_undo_alloc", rd_graph_undo_alloc, print_graph_undo_alloc, rbp_aly_safe_entry,
+      punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_UPDATE_BYTES, "graph_update_bytes", rd_graph_update_bytes, print_graph_update_bytes,
+      rbp_aly_safe_entry, punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
 };
 
 static logic_log_manager_t g_logic_lmgrs[] = {

@@ -22,8 +22,7 @@
  *
  * -------------------------------------------------------------------------
  */
-#include "knl_graph_ddl.h"
-#include "knl_graph_extent.h"
+#include "knl_graph_segment_internal.h"
 #include "knl_graph_redo.h"
 #include "knl_database.h"
 #include "knl_extern_table_defs.h"
@@ -66,21 +65,15 @@ typedef struct st_graph_extent_page_body {
 
 typedef char graph_extent_body_fits[(sizeof(graph_extent_page_body_t) + sizeof(rd_graph_format_page_t) < 8192) ? 1 : -1];
 
-typedef struct st_graph_disk_seg {
-    knl_session_t *session;
-    space_t *space;
-    uint32 graph_id;
-    uint32 segment_id;
-    uint16 virtual_partition_id;
-    uint8 kind;
-    uint32 logical_extent;
-    page_id_t data_first;
-    uint16 data_count;
-    page_id_t entry;
-    uint8 root_level;
-} graph_disk_seg_t;
-
 static graph_mapping_guard_t g_graph_guard;
+
+uint16 graph_extent_page_count(const graph_disk_seg_t *seg)
+{
+    if (seg == NULL || seg->logical_extent_pages == 0) {
+        return (uint16)GRAPH_LOGICAL_EXTENT_PAGES;
+    }
+    return seg->logical_extent_pages;
+}
 
 static void graph_unpack_page(const pagid_data_t src, page_id_t *id)
 {
@@ -191,7 +184,7 @@ static int graph_base_covers(uint32 extent_no, uint32 base, uint8 level)
     return (uint64)extent_no >= base && (uint64)extent_no < (uint64)base + coverage;
 }
 
-static void graph_maybe_crash(knl_session_t *session, const char *point)
+void graph_maybe_crash(knl_session_t *session, const char *point)
 {
     const char *env = getenv("GRAPH_CRASH_POINT");
 
@@ -205,7 +198,7 @@ static void graph_maybe_crash(knl_session_t *session, const char *point)
     _exit(42);
 }
 
-static status_t graph_format_logged(knl_session_t *session, space_t *space, page_id_t page_id, page_type_t type,
+status_t graph_format_logged(knl_session_t *session, space_t *space, page_id_t page_id, page_type_t type,
     const void *body, uint32 body_size)
 {
     char buf[sizeof(rd_graph_format_page_t) + sizeof(graph_extent_page_body_t)];
@@ -264,7 +257,7 @@ static status_t graph_format_new(knl_session_t *session, space_t *space, page_id
     return status;
 }
 
-static status_t graph_read_bytes(knl_session_t *session, page_id_t page_id, page_type_t expect, void *body,
+status_t graph_read_bytes(knl_session_t *session, page_id_t page_id, page_type_t expect, void *body,
     uint32 body_size)
 {
     page_head_t *page = NULL;
@@ -326,7 +319,7 @@ static status_t graph_format_data_pages(graph_disk_seg_t *seg)
     for (i = 0; i < seg->data_count; i++) {
         graph_page_identity_t identity;
         page_id_t page_id = seg->data_first;
-        uint64 logical = (uint64)seg->logical_extent * GRAPH_LOGICAL_EXTENT_PAGES + i;
+        uint64 logical = (uint64)seg->logical_extent * graph_extent_page_count(seg) + i;
 
         if (logical > 0xFFFFFFFFULL) {
             OG_THROW_ERROR(ERR_INVALID_PARAMETER, "logical page");
@@ -533,11 +526,12 @@ static status_t graph_publish_root(graph_disk_seg_t *seg, page_id_t root_page)
     knl_securec_check(ret);
     head = &head_body.head;
     graph_ref_from_body(&head->extent_map_root, root_page, &root_body);
-    next_page = ((uint64)seg->logical_extent + 1) * GRAPH_LOGICAL_EXTENT_PAGES;
+    next_page = ((uint64)seg->logical_extent + 1) * (head->logical_extent_pages == 0 ?
+        GRAPH_LOGICAL_EXTENT_PAGES : head->logical_extent_pages);
     if (next_page > 0xFFFFFFFFULL) {
         next_page = 0xFFFFFFFFULL;
     }
-    if (head->next_logical_page_no < (uint32)next_page) {
+    if (seg->kind != GRAPH_SEG_VERTEX && head->next_logical_page_no < (uint32)next_page) {
         head->next_logical_page_no = (uint32)next_page;
     }
     if ((uint64)head->allocated_page_count + seg->data_count > 0xFFFFFFFFULL) {
@@ -566,7 +560,7 @@ static status_t graph_publish_root(graph_disk_seg_t *seg, page_id_t root_page)
     return OG_SUCCESS;
 }
 
-static status_t graph_bind_extent(graph_disk_seg_t *seg)
+status_t graph_bind_extent(graph_disk_seg_t *seg)
 {
     graph_segment_page_body_t head_body;
     page_id_t top;
@@ -578,10 +572,10 @@ static status_t graph_bind_extent(graph_disk_seg_t *seg)
         return OG_ERROR;
     }
     seg->data_count = (uint16)seg->space->ctrl->extent_size;
-    if (seg->data_count > GRAPH_LOGICAL_EXTENT_PAGES) {
-        seg->data_count = GRAPH_LOGICAL_EXTENT_PAGES;
+    if (seg->data_count > graph_extent_page_count(seg)) {
+        seg->data_count = graph_extent_page_count(seg);
     }
-    last = (uint64)seg->logical_extent * GRAPH_LOGICAL_EXTENT_PAGES + seg->data_count - 1;
+    last = (uint64)seg->logical_extent * graph_extent_page_count(seg) + seg->data_count - 1;
     if (seg->kind == GRAPH_SEG_EDGE && last > GRAPH_EDGE_MAX_LOGICAL_PAGE) {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "edge logical page");
         return OG_ERROR;
@@ -786,7 +780,7 @@ static status_t graph_create_segment(graph_disk_seg_t *seg)
     body.head.virtual_partition_id = seg->virtual_partition_id;
     body.head.graph_id = seg->graph_id;
     body.head.segment_id = seg->segment_id;
-    body.head.logical_extent_pages = GRAPH_LOGICAL_EXTENT_PAGES;
+    body.head.logical_extent_pages = graph_extent_page_count(seg);
     TO_PAGID_DATA(INVALID_PAGID, body.head.extent_map_root.physical_page_id);
 
     log_atomic_op_begin(seg->session);
@@ -806,7 +800,36 @@ static status_t graph_create_segment(graph_disk_seg_t *seg)
     return graph_insert_segment(seg->session, seg);
 }
 
-static status_t graph_open_segment(knl_session_t *session, graph_ddl_def_t *def, graph_disk_seg_t *seg, bool32 create)
+static status_t graph_load_extent_pages(graph_disk_seg_t *seg)
+{
+    graph_segment_page_body_t body;
+
+    if (graph_read_bytes(seg->session, seg->entry, PAGE_TYPE_GRAPH_SEG_HEAD, &body, sizeof(body)) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    seg->logical_extent_pages = body.head.logical_extent_pages;
+    if (seg->logical_extent_pages == 0) {
+        seg->logical_extent_pages = (uint16)GRAPH_LOGICAL_EXTENT_PAGES;
+    }
+    return OG_SUCCESS;
+}
+
+static void graph_choose_extent_pages(graph_disk_seg_t *seg)
+{
+    uint32 extent_pages;
+
+    seg->logical_extent_pages = (uint16)GRAPH_LOGICAL_EXTENT_PAGES;
+    if (seg->kind != GRAPH_SEG_VERTEX || seg->space == NULL || seg->space->ctrl == NULL) {
+        return;
+    }
+    extent_pages = seg->space->ctrl->extent_size;
+    if (extent_pages >= 8 && extent_pages <= GRAPH_LOGICAL_EXTENT_PAGES &&
+        (extent_pages & (extent_pages - 1)) == 0) {
+        seg->logical_extent_pages = (uint16)extent_pages;
+    }
+}
+
+status_t graph_open_segment(knl_session_t *session, graph_ddl_def_t *def, graph_disk_seg_t *seg, bool32 create)
 {
     bool32 found = OG_FALSE;
     errno_t ret = memset_sp(seg, sizeof(*seg), 0, sizeof(*seg));
@@ -819,9 +842,10 @@ static status_t graph_open_segment(knl_session_t *session, graph_ddl_def_t *def,
             OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "graph segment", def->graph_name);
             return OG_ERROR;
         }
+        graph_choose_extent_pages(seg);
         return graph_create_segment(seg);
     }
-    return OG_SUCCESS;
+    return graph_load_extent_pages(seg);
 }
 
 status_t knl_graph_write_extent(knl_handle_t handle, graph_ddl_def_t *def)
@@ -838,7 +862,7 @@ status_t knl_graph_write_extent(knl_handle_t handle, graph_ddl_def_t *def)
     return graph_bind_extent(&seg);
 }
 
-static status_t graph_resolve_page(graph_disk_seg_t *seg, uint32 logical_page, page_id_t *physical, uint8 *level)
+status_t graph_resolve_page(graph_disk_seg_t *seg, uint32 logical_page, page_id_t *physical, uint8 *level)
 {
     graph_segment_page_body_t head_body;
     graph_mapping_page_ref_t ref;
@@ -853,7 +877,7 @@ static status_t graph_resolve_page(graph_disk_seg_t *seg, uint32 logical_page, p
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "edge logical page");
         return OG_ERROR;
     }
-    if (graph_logical_page_split(logical_page, GRAPH_LOGICAL_EXTENT_PAGES, &extent_no, &page_offset) != OG_SUCCESS) {
+    if (graph_logical_page_split(logical_page, graph_extent_page_count(seg), &extent_no, &page_offset) != OG_SUCCESS) {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "logical page");
         return OG_ERROR;
     }
@@ -990,5 +1014,46 @@ status_t knl_graph_read_page(knl_handle_t handle, graph_ddl_def_t *def)
     }
     OG_LOG_RUN_INF("GRAPH_RESOLVE logical=%u file=%u page=%u level=%u", def->map_extent_no, (uint32)physical.file,
         physical.page, (uint32)level);
+    return OG_SUCCESS;
+}
+
+status_t graph_segment_set_hwm(graph_disk_seg_t *seg, uint32 hwm, uint16 slot_size, uint16 slots_per_page,
+    uint16 itl_capacity)
+{
+    graph_segment_page_body_t head_body;
+    rd_graph_extent_publish_t redo;
+    page_head_t *page = NULL;
+    graph_segment_head_t *head = NULL;
+    errno_t ret;
+
+    log_atomic_op_begin(seg->session);
+    buf_enter_page(seg->session, seg->entry, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    page = (page_head_t *)CURR_PAGE(seg->session);
+    if (page->type != PAGE_TYPE_GRAPH_SEG_HEAD) {
+        buf_leave_page(seg->session, OG_FALSE);
+        log_atomic_op_end(seg->session);
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph segment page");
+        return OG_ERROR;
+    }
+    ret = memcpy_sp(&head_body, sizeof(head_body), (char *)page + PAGE_HEAD_SIZE, sizeof(head_body));
+    knl_securec_check(ret);
+    head = &head_body.head;
+    head->next_logical_page_no = hwm;
+    if (head->default_slot_size == 0 && slot_size != 0) {
+        head->default_slot_size = slot_size;
+        head->default_slots_per_page = slots_per_page;
+        head->fixed_itl_capacity = itl_capacity;
+    }
+    ret = memcpy_sp((char *)page + PAGE_HEAD_SIZE, PAGE_VALID_SIZE(seg->session), &head_body, sizeof(head_body));
+    knl_securec_check(ret);
+    ret = memset_sp(&redo, sizeof(redo), 0, sizeof(redo));
+    knl_securec_check(ret);
+    redo.page_id = seg->entry;
+    redo.root = head->extent_map_root;
+    redo.next_logical_page_no = head->next_logical_page_no;
+    redo.allocated_page_count = head->allocated_page_count;
+    log_put(seg->session, RD_GRAPH_EXTENT_PUBLISH, &redo, sizeof(redo), LOG_ENTRY_FLAG_NONE);
+    buf_leave_page(seg->session, OG_TRUE);
+    log_atomic_op_end(seg->session);
     return OG_SUCCESS;
 }

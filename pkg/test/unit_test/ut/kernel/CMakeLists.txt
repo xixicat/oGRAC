@@ -63,6 +63,19 @@ set_target_properties(knl_graph_extent_test PROPERTIES
     LINKER_LANGUAGE "C"
     RUNTIME_OUTPUT_DIRECTORY ${OGRACDB_BIN})
 
+add_executable(knl_graph_slot_test
+    ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/kernel/graph_slot_test.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_slot.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c)
+target_include_directories(knl_graph_slot_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
+    ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check
+    ${CMAKE_SOURCE_DIR}/pkg/src/common
+    ${CMAKE_SOURCE_DIR}/platform/huawei_security/include)
+set_target_properties(knl_graph_slot_test PROPERTIES
+    LINKER_LANGUAGE "C"
+    RUNTIME_OUTPUT_DIRECTORY ${OGRACDB_BIN})
+
 add_executable(knl_graph_catalog_ddl_test
     ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/kernel/graph_catalog_ddl_test.c
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_catalog.c)

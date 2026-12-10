@@ -40,6 +40,7 @@ extern "C" {
 
 typedef struct st_graph_prop_def {
     char name[GRAPH_NAME_LEN];
+    char value[GRAPH_NAME_LEN];
     uint16 datatype;
     uint16 size;
     uint8 nullable;
@@ -67,6 +68,14 @@ typedef struct st_graph_ddl_def {
     uint32 map_extent_no;
     uint32 map_partition;
     uint8 map_kind;
+    char external_id[GRAPH_NAME_LEN];
+    char return_prop[GRAPH_NAME_LEN];
+    char bind_name[64];
+    char bind_value[GRAPH_NAME_LEN];
+    uint32 vertex_op;
+    uint32 vertex_count;
+    uint64 as_of_scn;
+    uint8 as_of_set;
 } graph_ddl_def_t;
 
 status_t knl_create_graph(knl_handle_t session, graph_ddl_def_t *def);

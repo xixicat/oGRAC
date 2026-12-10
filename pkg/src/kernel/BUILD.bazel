@@ -36,6 +36,8 @@ cc_library (
         "graph/knl_graph_segment.c",
         "graph/knl_graph_id.c",
         "graph/knl_graph_layout.c",
+        "graph/knl_graph_slot.c",
+        "graph/knl_graph_vertex.c",
         "buffer/pcr_pool.c",
         "catalog/dc_dump.c",
         "catalog/dc_log.c",

@@ -168,6 +168,7 @@ typedef enum en_sql_type {
     OGSQL_TYPE_USE_GRAPH,
     OGSQL_TYPE_GRAPH_WRITE,
     OGSQL_TYPE_GRAPH_READ,
+    OGSQL_TYPE_GRAPH_VERTEX,
     OGSQL_TYPE_DDL_CEIL,       /* pseudo */
     OGSQL_TYPE_ANONYMOUS_BLOCK,
     OGSQL_TYPE_PL_CEIL_END, /* pl_pseudo_end */

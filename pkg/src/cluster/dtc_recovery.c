@@ -3278,6 +3278,15 @@ bool8 dtc_get_page_id_by_redo(log_entry_t *log, page_id_t *page_id_value)
         case RD_GRAPH_FORMAT_PAGE:
             DTC_GET_PAGE_ID_REDO(log->data, rd_graph_format_page_t, page_id, *page_id_value);
             break;
+        case RD_GRAPH_ALLOC_SLOT:
+            DTC_GET_PAGE_ID_REDO(log->data, rd_graph_alloc_slot_t, page_id, *page_id_value);
+            break;
+        case RD_GRAPH_UNDO_ALLOC:
+            DTC_GET_PAGE_ID_REDO(log->data, rd_graph_undo_alloc_t, page_id, *page_id_value);
+            break;
+        case RD_GRAPH_UPDATE_BYTES:
+            DTC_GET_PAGE_ID_REDO(log->data, rd_graph_update_bytes_t, page_id, *page_id_value);
+            break;
         case RD_LEAVE_PAGE:
         case RD_LEAVE_TXN_PAGE: {
             dtc_rcy_pop_page_id(OG_TRUE, page_id_value);

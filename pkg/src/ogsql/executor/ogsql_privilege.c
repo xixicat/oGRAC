@@ -1935,6 +1935,7 @@ static priv_tab_def g_priv_tab_def[] = {
     [OGSQL_TYPE_USE_GRAPH] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
     [OGSQL_TYPE_GRAPH_WRITE] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
     [OGSQL_TYPE_GRAPH_READ] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
+    [OGSQL_TYPE_GRAPH_VERTEX] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
     [OGSQL_TYPE_DROP_TABLE] = { OG_INVALID_ID32, DROP_ANY_TABLE, sql_check_drop_tab_priv },
     [OGSQL_TYPE_DROP_INDEX] = { OG_INVALID_ID32, DROP_ANY_INDEX, sql_check_drop_priv },
     [OGSQL_TYPE_DROP_SEQUENCE] = { OG_INVALID_ID32, DROP_ANY_SEQUENCE, sql_check_drop_priv },
