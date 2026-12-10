@@ -1,10 +1,10 @@
 # oGRAC 分布式属性图存储设计
 
-状态：待总体确认
+状态：待总体确认（含第 26 节第一期实施计划）
 日期：2026-10-25
-范围：广告与搜索场景的分布式属性图，第一期架构与持久化设计
+范围：广告与搜索场景的分布式属性图，第一期架构、持久化设计与实施顺序
 
-本文汇总已讨论并确认的设计思路、数据结构、用户接口、适用场景和选择原因。确认本文后，再进入实施计划和编码。
+本文汇总已讨论并确认的设计思路、数据结构、用户接口、适用场景和选择原因。第 26 节是第一期实施计划。确认本文后按该节编码。
 
 ## 1. 阅读方式
 
@@ -16,7 +16,7 @@
 4. 编号化的数据结构和字段用途。
 5. 复杂查询如何使用这些结构完成遍历。
 6. 用户接口、Schema 变更和分区变更。
-7. 模块落点、分期范围和待确认清单。
+7. 模块落点、分期范围、第一期实施计划和待确认清单。
 
 文中的编号 `01`–`28` 与数据结构关系图一致，后续评审可直接引用编号。
 
@@ -2354,7 +2354,7 @@ STORAGE (
 PARTITION BY HASH (tenant_id, external_id);
 ```
 
-DDL 根据图的 `VERTEX_INLINE_SIZE` 校验编码宽度，且 Inline 投影不超过 8 个；图级预算为0时不允许声明 Vertex Inline Properties。变长属性自动进入 `24`。Vertex/Edge 的两位状态使用Meta中已有的 `inline_property_state_bitmap`，不占用图级Inline预算。顶点类型名同时注册为 Label，并取得一个不可变的常用序号。广告图中的 `User` 取得序号 0。这条语法不写 `COMMON`。31 个常用序号用完后，`CREATE VERTEX TYPE` 失败。
+DDL 根据图的 `VERTEX_INLINE_SIZE` 校验编码宽度，且 Inline 投影不超过 8 个；图级预算为0时不允许声明 Vertex Inline Properties。变长属性自动进入 `24`。第一期没有列表类型。多值属性存成一列分隔字符串或 JSON，返回结果时再拆成列表。Vertex/Edge 的两位状态使用Meta中已有的 `inline_property_state_bitmap`，不占用图级Inline预算。顶点类型名同时注册为 Label，并取得一个不可变的常用序号。广告图中的 `User` 取得序号 0。这条语法不写 `COMMON`。31 个常用序号用完后，`CREATE VERTEX TYPE` 失败。
 
 第一期不提供按 Vertex Type 配置的 `VERTEX INLINE ADJACENCY`，因为它会破坏同一图Vertex Slot宽度固定的约束。低度边放在多个顶点共用的 Packed 页上。
 
@@ -2452,6 +2452,8 @@ STORAGE (
 );
 ```
 
+同一个名字可以对应多组端点。每一组 `(name, src_vertex_type_id, dst_vertex_type_id)` 各占一个 `edge_type_id`，页面格式不变。`[:IS_LOCATED_IN]` 在绑定时解析成与两端顶点类型相容的那些 `edge_type_id`；端点类型不相容的同名边不会被这条模式扫到。
+
 第一期 DDL 不接受 `ZONEMAP`，也不接受修改已有排序键的 `ALTER`。邻接页不保存 Zone Map，排序只决定该方向的 `sort_key_id`、`sort_desc` 和写入顺序。例子里 OUT 和 IN 的 `timestamp` 都是各自投影的序号 0，因此 `out_sort_ordinal` 和 `in_sort_ordinal` 都是 `0x80`，两个 `sort_desc` 都是 1。省略某一边的 `SORT BY` 时，那一边写 `0x00` 和 `sort_desc=0`。`SORT BY` 的属性必须属于这一边的 Inline 投影，每一边只能有一个键。`detail` 未列入 Inline 子句，进入 `25`，也不能作为排序键。例子中的 EDGE INLINE 编码值为 16B，因此 AUTO 选择 56B Canonical Edge Slot。OUT 的编码值是 10B，加上 2B 状态位图后选用 16B 负载，`entry_format` 为 `ENTRY_32`。IN 的编码值是 5B，加上 2B 状态位图后选用 8B 负载，`entry_format` 为 `ENTRY_24`。这三档分别写入 `edge_inline_bytes`、`out_inline_bytes` 和 `in_inline_bytes`。显式配置支持 `COMPACT`、`INLINE_8`、`INLINE_16` 和 `INLINE_24`；编码宽度分别校验：EDGE INLINE 不超过所选预算且投影不超过 8 个；OUT 与 IN 各自不超过所选的 8B 或 16B，其中 2B `inline_property_state_bitmap` 计入方向预算。`entry_format` 由方向负载宽度决定：0B 是 `ENTRY_16`，8B 是 `ENTRY_24`，16B 是 `ENTRY_32`。
 
 例子中的 OUT/IN `timestamp` 使用 `WARNING`，因此完整时间戳必须保留在规范 Edge Slot 或 `25`。超出2026 Base的 `INLINE_TIME32` 秒范围时，边写入仍成功，但邻接项对应状态设置为`10`，查询批量回读规范时间戳。默认策略仍是 `REJECT`。
@@ -2474,23 +2476,49 @@ SET SUPER NODE POLICY (
 
 ### 17.6 查询接口
 
-第一阶段支持：
+会话先指定图：
+
+```sql
+USE GRAPH ad_graph;
+```
+
+未执行 `USE GRAPH` 就提交 Cypher 时返回明确错误。`SET GRAPH READ CONSISTENCY` 仍然只覆盖当前会话的读模式。
+
+第一期查询分两层。
+
+基本层：
 
 - 定点 `MATCH`；
 - 指定 Edge Type 的一跳和 `*1..6` 有限变长路径；
 - Label、顶点属性和边属性过滤；
-- `WHERE`、`RETURN`、聚合、`ORDER BY`、`LIMIT`；
+- `WHERE`、`RETURN`、聚合、`DISTINCT`、`ORDER BY`、`LIMIT`；
 - 参数绑定；
 - `id(vertex)` 返回 VID，`id(edge)` 返回 EID；
+- `coalesce`、`toInteger`；
 - `EXPLAIN` 显示 Expand、分区交换和预取计划。
+
+为跑通 LDBC SNB Interactive v1 而纳入第一期的子集。查询尽量使用官方 Cypher 原文；某条必须改写时，实施记录保留原文、改写和等价理由：
+
+- `WITH` 管道，包括中间的聚合、`ORDER BY` 和 `LIMIT`；
+- `OPTIONAL MATCH`；
+- `UNWIND`；
+- `collect`、`head`、`size`、`CASE`；
+- 列表、列表下标、列表推导、模式推导和 `reduce`；
+- 模式谓词，例如 `NOT (a)-[:KNOWS]-(b)`；
+- 无上界变长路径 `*0..` 和 `*`，按边去重，不进入环；
+- 一个模式里并列多个边类型，例如 `[:HAS_TYPE|IS_SUBCLASS_OF*0..]`；
+- `shortestPath` 和 `allShortestPaths`；
+- `nodes()`、`relationships()`、`length()`、`startNode()`、`endNode()`；
+- `datetime({epochMillis: ...})` 以及结果上的 `.month`、`.day`；
+- 一条 `CREATE` 同时建立顶点和边。顶点可以带多个 Label，例如 `(p:Post:Message {...})`：其中恰好一个是顶点类型名，其余是该类型上的 Label。
 
 后续增加：
 
 - 向量起点过程；
 - 边向量过滤；
-- 更完整的 OpenCypher 写语句和最短路径。
+- 上面两层没有覆盖的 OpenCypher 语句。
 
-写入接口包括按 External ID 创建顶点、按 Edge Type 创建边、更新属性和删除对象。所有结构修改都在数据库事务中执行。
+写入接口包括按 External ID 创建顶点、按 Edge Type 创建边、更新属性和删除对象。所有结构修改都在数据库事务中执行。多值属性的存法见第 17.2 节。
 
 ### 17.7 Catalog
 
@@ -2559,7 +2587,7 @@ Catalog 使用现有系统表机制。ID Map 和 Label 倒排是 PCR B-tree，�
 
 `SYS_GRAPH_PARTITION_KEY` 的主键是 `(graph_id, vertex_type_id, key_ordinal)`，列是 `property_id UINT32`。分区表达式由这些属性按 ordinal 组成。
 
-`SYS_GRAPH_EDGE_TYPE` 的主键是 `(graph_id, edge_type_id)`：
+`SYS_GRAPH_EDGE_TYPE` 的主键是 `(graph_id, edge_type_id)`。名称单独不唯一，`(graph_id, name, src_vertex_type_id, dst_vertex_type_id)` 唯一：
 
 | 列 | 类型 | 说明 |
 |---|---|---|
@@ -2808,11 +2836,14 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 - Catalog、ID Map、Label Set；
 - 顶点、规范边、DIRECT、PACKED、EXTERNAL 邻接读写；
 - EDGE/OUT/IN Inline Properties；
-- 基本 OpenCypher 读查询和有限变长路径；
+- 第 17.6 节的基本查询，以及跑通 LDBC SNB Interactive v1 所需的查询子集；
 - 语句级一致读；
 - 单写节点和多读节点；
 - 超级节点哈希分片；
-- 页面转储、恢复和回归测试。
+- 页面转储、恢复和回归测试；
+- 经 `ogracd` 跑通 LDBC SNB Interactive v1 的 IC1–IC14、IS1–IS7、INS1–INS8，口径见第 26.1 节。
+
+第一期内部按第 26 节的 M0–M14 实施。先走跑通 LDBC 的路径 M0–M6、M10–M12，再补 M7 Inline 属性、M8 删除与回收、M9 超级节点、M13 集群和 M14 运维。持久化结构在 M1 一次定稿。M7 之前，`INLINE PROPERTIES`、`SORT BY` 和 `SUPER NODE POLICY` 的 DDL 返回明确的不支持，不写盘。
 
 ### 第二期
 
@@ -2826,7 +2857,7 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 
 ### 后续
 
-- 更完整的 OpenCypher；
+- 更完整的 OpenCypher（超出第 17.6 节已列入第一期的子集）；
 - 分区键重建工具；
 - 自动切图和社区分区；
 - 更丰富的压缩邻接格式。
@@ -3001,6 +3032,8 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 | 独占邻接页按槽号扫描 | 有排序键时用 `ordered_slot` 数组，页链按键有序 | 槽号不能改，否则 Locator 失效；追加写在页尾对不上时间降序 |
 | 每次插入都更新目录上的精确计数 | 热路径只更新本数据页的 `live_count`，目录计数是提示 | 多个分片项在同一目录页时，精确计数会把插入重新串行化 |
 | 边布局只有一个 `inline_value_bytes`，类型各自编号 | 图内统一编号，并分开记录 EDGE、OUT、IN 三种宽度 | 点击边的规范槽、OUT 和 IN 不是同一档宽度 |
+| 第一期查询只有一跳和 `*1..6`，最短路径放在后续 | 第一期包含第 17.6 节列出的 LDBC 查询子集 | 交付目标包含全部 Interactive 用例，最短路径无法改写掉 |
+| 一个边类型名只有一对端点 | 同名边类型按端点对各占一个 `edge_type_id` | `IS_LOCATED_IN`、`HAS_TAG` 各有多组端点，页面格式不因此改变 |
 
 ## 25. 总体确认清单
 
@@ -3026,6 +3059,7 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 18. Property Row复用普通PCR Heap表。`owner_id` 和 generation 必须等于槽。同一类型的新旧 Schema Layout 各自解码，不插入私有24B行前缀。
 19. 公共Graph Page Identity固定24B V1兼容前缀；Segment、Extent Map、Vertex、Edge和两类Adjacency页面在各自Header中独立管理8-bit Format Version与Header长度。
 20. Phase 1 Adjacency Data Header为56B，只使用 `free_begin/free_end` 管理变长空间；Zone Map、Bloom Filter和页面级失效掩码延后到独立Format V2，并通过整页重写启用。
+21. 第一期按第 26 节实施。LDBC 用例算通过，必须经服务端执行并与参考答案逐行一致。同名边类型可以有多组端点。Cypher 用 `USE GRAPH` 选择图。多值属性按字符串或 JSON 存放。
 
 以下参数保留为上线前基准测试项，不改变上述结构：
 
@@ -3036,3 +3070,217 @@ ID构造函数返回 `status_t`，在写入输出参数前校验generation非0�
 - 拉页与移动计算的切换阈值；
 - Logical Extent页数；
 - 最终一致模式允许的陈旧窗口。
+
+## 26. 第一期实施计划
+
+本节把第 22 节的第一期拆成可独立验收的里程碑。各里程碑开工时另写任务级步骤，放在 `docs/superpowers/plans/`。步骤里的类型名和函数名以第 21 节和本节为准；要改名时先改本文。不估算日历时间。
+
+页面操作分两层。纯函数层接收页面缓冲区和参数，例如在一张顶点页上分配槽。会话层负责 Latch、Redo、Undo，并调用同一个纯函数。回放函数也调用这个纯函数。纯函数层由不启动实例的单元测试覆盖，会话层由 SQL 回归和崩溃恢复脚本覆盖。
+
+### 26.1 交付口径
+
+一个 LDBC 用例算通过，必须同时满足：
+
+1. 语句经 `ogsql` 或 `ogconn` 发给 `ogracd`，由服务端的 Cypher 前端和图存储执行。
+2. 返回结果与参考答案逐行逐列相等。顺序敏感的查询比较顺序，其余先排序再比。
+3. 参考答案由两套互相独立的实现算出，并且彼此一致。第一套是官方参考 SQL，在 DuckDB 或 PostgreSQL 上跑同一份数据。第二套是移出内核后的内存参考实现。两套不一致时逐条查清，不以其中一套单独写入参考答案。
+
+报告结果时分开给三个数：执行了多少条、其中多少条有参考答案可比、比对一致多少条。只检查排序、条数或端点存在，不算通过。
+
+LDBC 官方流程是由参考实现生成 `validation_params`，再交给官方 driver 校验。接入官方 Java driver 是第 26.4 节 M12 的可选任务，不代替上面的两套对照。
+
+### 26.2 已有实现
+
+截至本节写入时，仓库里和图相关的代码是：
+
+| 项 | 状态 |
+|---|---|
+| `pkg/src/kernel/graph/knl_graph_id.{h,c}` | VID/EID 编解码，符合第 6.1 节和第 21 节。保留。 |
+| `pkg/test/unit_test/ut/kernel/graph_id_test.c` | 自带 `main` 的检查程序，没有接入 `knl_test` 或其它构建目标。 |
+| `knl_graph_snb.c`、`knl_graph_query.c` 及其头文件 | 写死 LDBC 类型的内存原型。没有页面、Buffer、Redo、Undo、MVCC、Catalog 和 Cypher。建顶点和建边调用了 ID 编码后丢弃结果。直接使用 `malloc`、`fprintf`、`strcpy`。文件在 `pkg/src/kernel/graph/`，并被列进内核构建，下一次构建会链进 `libogkernel`。 |
+| 原型的查询检查 | 没有对照期望结果。IC1 用另一套跳数展开核对距离；多数查询只检查自身的排序、条数或日期范围；IC6、IC12 没有断言；IC14 只走一条最短路。 |
+| 第 7–17 节的其余内容 | 未实现。页类型枚举止于 `PAGE_TYPE_PUNCH_PAGE`，日志类型没有 200–239 区间，没有 `pkg/src/ogsql/cypher/`，没有 `SYS_GRAPH*` 系统表。 |
+| 参考答案 | 测试数据不带期望输出。仓库里目前没有可对照的答案文件。 |
+
+M0 把内存原型移出内核，改造成第 26.1 节的第二套参考实现。在此之前，不把该原型的运行结果称为用例通过。
+
+### 26.3 顺序
+
+```text
+M0 基线 ── M1 结构与布局 ── M2 Catalog 与 DDL ── M3 Segment 与 Redo
+                                                    │
+                                   M4 顶点 ── M5 边与共页邻接 ── M6 独占目录与邻接数据页
+                                                                         │
+              ┌──────────────────────────────────────────────────────────┤
+              │ 跑通 LDBC 的路径                                          │ 第一期其余部分
+       M10 基本查询 ── M11 LDBC 查询子集 ── M12 端到端            M7 Inline ── M8 删除与回收 ── M9 超级节点
+                                                                         │
+                                                                  M13 一写多读 ── M14 运维与收口
+```
+
+M7–M9 只依赖 M6，可以与 M10–M12 并行。M13 依赖 M3–M9。M14 在其余里程碑之后收口。
+
+LDBC 测试图的度数远低于默认晋升阈值 100000，更新流只有插入，单节点即可运行。因此 M7、M8、M9、M13、M14 不在跑通 LDBC 的必经路径上。先完成 M0–M6 和 M10–M12，再补这五项。代价是 M7 落地时要给已经存在的执行器补上 Inline 过滤下推。
+
+### 26.4 里程碑
+
+#### M0 基线与参考答案
+
+把 `knl_graph_snb*` 和 `knl_graph_query.c` 移到 `pkg/test/ldbc_snb/ref/`，从内核构建清单删除。`pkg/src/kernel/graph/` 只保留 ID 编解码。用真实构建跑通 `ogracd`，并跑一遍改动前已有的 SQL 回归，记下基线。ID 测试接入不启动实例的单元测试目标。
+
+用第 26.1 节的两套实现，为 IC1–IC14、IS1–IS7 生成「只装初始数据」和「应用全部更新之后」两个时点的参考答案。修正内存参考实现里缺失的检查，包括 IC14 的全部最短路。两套一致才写入 `pkg/test/ldbc_snb/golden/`。并列排序、时区和 NULL 排序有分歧时，以 LDBC 规范文本裁决。
+
+验收：新构建出的 `ogracd` 不含 `snb_` 符号；已有回归与改动前一致；21 条读查询的全部替换参数都有参考答案，两套实现的差异数为 0，或者每条差异都有书面结论。
+
+#### M1 持久化结构与布局计算
+
+对应第 6、7.1、7.3、7.4、7.5、8.1、8.2、9、10.3、11 节的结构定义，以及第 23 节的大小和偏移测试。
+
+`pkg/src/upgrade_check/knl_graph_persistent.h` 一次定义第 7 节编号 01–28 用到的全部持久化结构。页类型增加 `PAGE_TYPE_GRAPH_SEG_HEAD`、`PAGE_TYPE_GRAPH_EXTENT_MAP`、`PAGE_TYPE_GRAPH_VERTEX`、`PAGE_TYPE_GRAPH_EDGE`、`PAGE_TYPE_GRAPH_ADJ_DIR`、`PAGE_TYPE_GRAPH_ADJ_DATA`、`PAGE_TYPE_GRAPH_FREE_DIR`。同步检查引用 `PAGE_TYPE_COUNT` 的视图、转储、恢复和备份代码。
+
+布局函数按页大小、槽宽和 ITL 容量算出 `slots_per_page` 以及 ITL、位图、槽区的偏移。边页结果超过 256 时截为 256。`graph_validate_vertex_def` 和 `graph_validate_edge_def` 在这里实现。
+
+验收：每个结构的大小和关键字段偏移与本文一致；8KB 页上 48B 顶点槽 164 个、64B 顶点槽 123 个、40B 边槽 196 个；16KB 和 32KB 同样复算；未知 Identity 版本和未注册的 Format Version 被拒绝；完整构建通过，已有回归不变。`pcr_itl_t` 的真实大小与第 7.1 节容量数字不一致时，先改本文再改代码。
+
+#### M2 Catalog 与图 DDL
+
+对应第 17.1–17.4、17.7、15、11.8、18.3 节。
+
+建立 14 张 `SYS_GRAPH*` 系统表和索引，写入 `initdb.sql` 和升级脚本。实现 `CREATE GRAPH`、`CREATE VERTEX TYPE`、`CREATE LABEL`、`CREATE EDGE TYPE`、`USE GRAPH` 和对应的 `DROP`。`DROP` 走 `HIDDEN` 再 `DROPPED`，对象非空时拒绝。每个顶点类型和边类型各建一张带 `owner_id`、`owner_generation`、`schema_layout_id` 的属性堆表，拒绝用户直接 DML 和 `SHRINK SPACE`。字典缓存提供按名查找顶点类型、按名和端点查找边类型、查找 Label 和 Schema Layout。同名边类型按第 17.4 节占多个 `edge_type_id`。常用 Label 序号和 `schema_layout_id` 在 Catalog 锁下分配。
+
+本里程碑对 `INLINE PROPERTIES`、`SORT BY`、`SUPER NODE POLICY` 返回明确的不支持。
+
+验收：建图建类型后能查到系统表行；重名、非法槽宽、非 2 的幂分区数、第 32 个常用 Label、非空 `DROP` 都失败；DDL 回滚不留行；重启后 Catalog 仍在。新建库和旧库升级都能得到这 14 张表。集群上的字典缓存失效广播留到 M13。
+
+#### M3 Segment、Extent Map 与图 Redo
+
+对应第 7.2、7.3、7.6 节。
+
+Segment 按首次写入延迟创建，Entry 登记到 `SYS_GRAPH_SEGMENT`，Extent 仍由现有表空间分配。实现 Extent Map 的单层和 Radix 增长，增长走整路径复制，只在 Segment Head 的 Root 引用上做一次发布。`graph_page_resolve` 按第 7.2 节的七步解析，身份或版本不符时先释放再重试。Mapping Guard 的接口在这里定下来，本里程碑给出单节点实现，集群实现留到 M13。落地 `RD_GRAPH_FORMAT_PAGE` 和 `RD_GRAPH_EXTENT_PUBLISH`。
+
+验收：逻辑页 0、`0xFFFFFF`、`0xFFFFFFFF` 的覆盖范围用 64 位计算；`PRESENT`、`RETIRED`、页偏移和跨数据文件边界被拒绝。在「新页 Redo 已写、映射尚未发布」和「映射已发布、事务尚未提交」两处杀进程，重启后只能看到完整的旧映射或完整的新映射。一个 Segment 增长到需要二级 Radix 后，重启仍能逐页解析。整 Extent 搬迁和 ABR 身份校验留到 M14。
+
+#### M4 顶点、属性行、ID Map 与最小 Cypher
+
+对应第 6.2、8.2、13、15、16.1 节，以及 `RD_GRAPH_ALLOC_SLOT` 和逻辑 Undo。
+
+顶点页按高水位分配。槽初始化、位图、`used_slots` 和 `free_hint` 在同一个 Redo 原子单元里完成。实现图页的 ITL、Undo、回滚和按查询 SCN 构造 CR。属性行写入后校验 `owner_id` 和 generation。ID Map 与 Label 倒排在同一事务里维护。实现 `graph_vertex_locate`、`graph_get_vertex`、`graph_create_vertex` 和 `graph_idmap_lookup`。
+
+Cypher 在这里只做最薄的一层：`CREATE (n:Type {...})`，以及 `MATCH (n:Type {key: $v}) RETURN n.prop, id(n)` 和参数绑定。语法文件从这一层开始，后面的里程碑只往上加规则。
+
+验收：位图按最低位在前；`free_hint` 回绕；满页写 `UINT16_MAX`。两个事务在同一页各分配一个槽，先分配的回滚后，另一个事务的位和计数还在。重复 External ID 报错。未提交的顶点别的会话读不到，提交后读到，旧快照读旧值。提交后杀进程仍能点查，未提交的查不到，不出现「位已置位但槽未初始化」。10 万个顶点跨多页、多个 Virtual Partition，重启后全部点查成功。
+
+#### M5 规范边、空闲目录、共页邻接
+
+对应第 9、9.1、10.3 的共页部分、10.4 的第一条边、11.1、16.2、16.5 节。
+
+边页按 Layout 分页，邻接项先用 `ENTRY_16`。空闲目录实现弹出、归还，以及崩溃后留下的 `CHECKED_OUT` 页的认领。共页对象支持原区间覆盖、向空闲区延伸、整份搬到空闲区、删除后缩短，放不下时换到另一张共页。建边按第 16.5 节的 `page_id` 顺序加锁，页集合变化后重试并继续使用已经分配的 EID，写完后复查两端顶点槽。实现 `graph_edge_locate`、`graph_get_edge`、`graph_create_edge`，以及 `graph_adj_resolve`、`graph_adj_open`、`graph_adj_fetch`、`graph_adj_close` 的无邻接和共页路径。
+
+Cypher 增加：先 `MATCH` 两端再 `CREATE` 一条边；一跳的正向、反向和无向匹配；返回边属性。
+
+验收：四档空闲桶划分正确，同一个逻辑页最多出现在一个桶。建边后两个方向都能扩展到对端。跨分区边满足第 9 节的六条身份校验。端点不存在时报错。A→B 与 B→A 并发不交叉等待。建边回滚后规范边、出邻接和入邻接一起消失。提交前后杀进程，这三处要么都在，要么都不在。每个顶点每类不超过 32 条边的图可以完整读写。
+
+#### M6 独占目录与邻接数据页
+
+对应第 10.3 的独占部分、10.4、11.3、16.2 节。
+
+`PACKED` 升到 `EXTERNAL` 由触发它的事务在一个事务内完成。实现独占目录链、`DIR_ENTRY`、`TYPE_LIST`，以及小列表改挂邻接数据页。邻接数据页有 Side Slot、`live_count`、拆页和 `next_page` 链，`directory_version` 按第 10.3 节比较。`DIRECT` 不由自动切换产生，但读到时要能解析。`SUPERNODE_SHARDED` 和 `MIGRATING` 在本里程碑的读路径上返回明确的不支持。顺序数组的结构在这里落地，有排序键的插入留到 M7。
+
+验收：对象种类 0 和 6–15 被拒绝；共页只接受 `OWNER_LISTS`；目录项指向的对象种类与 `shard_count` 不符视为损坏。第 33 条同类边触发晋升。晋升前提交的查询读到旧对象，之后的查询读到新结构；晋升事务回滚后顶点槽恢复。同一方向可以出现第二种边类型。一个顶点 5000 条边跨多张数据页，扫描结果与插入集合一致。崩溃恢复覆盖晋升和拆页。
+
+#### M7 Inline 属性与邻接过滤
+
+对应第 8.1、11.2–11.8、17.2、17.4、16.2 节。
+
+实现 `INLINE_INT8` 到 `INLINE_FP64`、`INLINE_TIME32`、`INLINE_TIME64`，两位状态，`OVERFLOW` 的 `REJECT` 和 `WARNING`，以及 `HASH32_VERIFY`。表达式先只接受直接属性，以及与投影完全相同的表达式；其余回读规范值。`ENTRY_24` 和 `ENTRY_32` 在这里启用。`SORT BY` 决定顺序数组的插入位置和按键提前停止。更新属性时，同一事务修改规范值和已经配置的副本。执行器把谓词下推到邻接项，状态 `10` 的项按 EID 批量回读。
+
+验收：第 23 节里 Inline、时间和 Hash 的测试项通过。第 17.4 节的 `CLICKED` 例子原样建成，规范槽为 56B，OUT 为 `ENTRY_32`，IN 为 `ENTRY_24`。降序链从链头读到整页越界后停止。更新排序键不改变 EID。过滤未命中的边不读取规范边槽。
+
+#### M8 删除、回收与多 Label
+
+对应第 8.2、9、15、16.6 节，以及 `RD_GRAPH_DELETE_MARK`、`RD_GRAPH_RECLAIM_SLOT`。
+
+删边在同一事务里标记规范边和两条邻接项，并维护所在页或小列表的计数。共页方向删光后回到 `NO_ADJACENCY`。删顶点实现 `RESTRICT` 和 `DETACH DELETE`，与并发建边按第 16.6 节的顺序配合。安全回收只在删除已提交、旧快照结束、Undo 不再需要该槽之后进行。generation 递增，已经是 `UINT16_MAX` 的槽退休。实现 `SET n:Label`、`REMOVE n:Label`、`SET n.prop = ...`，外部 Label Set 按指纹找候选后再逐个成员比较。顶点段高水位以下的空槽回收属于第二期，本里程碑不做。
+
+验收：第 23 节的删除、回收、并发建边与删顶点、多 Label 测试项通过。反复建删同一批对象后，边段和邻接目录段不无限增长。回收条件集中在一个函数里，并单独测试。
+
+#### M9 超级节点
+
+对应第 10.3 的分片数组和迁移对象、10.4、14、17.5 节。
+
+实现 `ALTER EDGE TYPE ... SET SUPER NODE POLICY`。第一期只实现 `HASH(neighbor_vid)`，其余分片策略的 DDL 返回不支持。迁移按第 14 节的九步执行：开始、双写、`COPIED`、后台复制、等待最小快照 SCN、收尾、切换、回收，以及重启后重新登记。查询只打开本次读到的那一组分片。
+
+验收：第 23 节「分片和重分片」的断言全部通过。把晋升阈值调小后，在迁移的各个阶段并发读写并杀进程，重启后结果仍等于已提交边的集合，不漏边、不重复。这项不在跑通 LDBC 的路径上，放在 M12 之后。
+
+#### M10 基本读查询
+
+对应第 16.2–16.4、17.6 的基本层，以及 `graph_expand`。
+
+实现多模式 `MATCH`，Label、顶点属性和边属性过滤，指定边类型的 `*1..6`，`WHERE`、`RETURN`、聚合、`DISTINCT`、`ORDER BY`、`SKIP`、`LIMIT`，`id()`、`coalesce`、`toInteger` 和 `EXPLAIN`。Frontier 先去重，再按 Virtual Partition 分桶。按 Label 扫描全图走倒排。图算子的输出接到现有的排序、聚合和 Limit 算子。计划节点为 `PLAN_NODE_GRAPH_SCAN`、`PLAN_NODE_GRAPH_EXPAND`、`PLAN_NODE_GRAPH_PATH`。
+
+验收：小图回归覆盖每种子句。第 2.3 节里不依赖向量的两条代表性查询得到预期结果。同一查询 SCN 下的多跳读到同一快照。`EXPLAIN` 的输出固定。IS1、IS3、IS4、IS5、IC2、IC8 与参考答案一致。Cypher 的 NULL、比较和排序与现有 SQL 表达式有差异的地方逐项核对，不默认等价。
+
+#### M11 LDBC 查询子集
+
+对应第 17.6 节的第二层。
+
+实现 `WITH`、`OPTIONAL MATCH`、`UNWIND`、`collect`、`head`、`size`、`CASE`、列表和下标、列表推导、模式推导、`reduce`、模式谓词、无上界变长路径、并列边类型、`shortestPath`、`allShortestPaths`、路径函数，以及 `datetime({epochMillis: ...})` 的 `.month` 和 `.day`。一条 `CREATE` 可以同时建顶点和边，顶点带多个 Label。同名边类型按端点解析。多值属性按第 17.2 节拆分。
+
+验收：每个特性有一组用小图可以手算的回归。官方 21 条读查询的文本都能解析、绑定并生成计划。列表和路径是执行器里的新值类型，这是 SQL 层最大的一块。最短路径不能靠改写查询回避；其余特性如果要收窄，必须改第 17.6 节，并在实施记录里给出改写和等价理由。
+
+#### M12 LDBC SNB Interactive 端到端
+
+先核对更新流里新增消息的 id 是否与已有 post、comment 的 id 重叠，确认下面的建模仍然成立。
+
+顶点类型取 `Person`、`Forum`、`Message`、`Place`、`Organisation`、`Tag`、`TagClass`。`Post`、`Comment`、`City`、`Country`、`Continent`、`University`、`Company` 作为 `COMMON` Label，共 14 个常用序号。初始数据里 post 与 comment 的 id 不相交，Place 与 Organisation 的 id 相交，所以每个顶点类型各用一个 ID Namespace。官方更新语句写 `(p:Post:Message {...})` 时，`Message` 是顶点类型，`Post` 是 Label。
+
+装载器读官方 `vanilla/static` 和 `vanilla/dynamic`，经 `ogconn` 批量执行参数化 `CREATE`。运行器对每条查询的每组替换参数执行并与参考答案比对，再按更新流顺序执行 INS1–INS8，然后用第二个时点的参考答案再跑一遍读查询。装载和更新完成后重启，再跑一遍读查询。
+
+验收：29 类操作全部经 `ogracd` 执行。21 条读查询在两个时点、全部参数上与参考答案一致。重启后结果不变。装载后的顶点数和各类边数等于 CSV 行数。输出三个数：执行数、可比数、一致数。不一致时给出第一条差异。这里会暴露前面里程碑的组合缺陷，修的时候回到对应里程碑，不在运行器里绕过。
+
+#### M13 一写多读
+
+对应第 4、5、7.2、16.3 节，以及第 19 节里第一期保留的路由字段。
+
+图页接入现有的页面传输和跨节点 CR。Mapping Guard 改为 DRC 资源，并确认 Extent 翻译缓存失效。读节点按 `SYS_GRAPH_PLACEMENT` 和 Preferred Instance 执行查询。非写节点上的写入返回明确错误。图 DDL 的字典缓存失效向集群广播。批量预取按第 16.3 节：远程页少时拉页，某一分区的 Frontier 大时把该桶送到目标节点。Placement 在线迁移、多写，以及 `TRANSACTION`、`EVENTUAL` 的完善属于第二期。
+
+验收：双节点上，写节点提交后读节点按语句 SCN 读到。读节点的长查询进行期间，写节点做晋升和拆页，读结果保持快照一致。写节点故障切换后数据完整。M12 的读查询在读节点上执行，与参考答案一致。
+
+#### M14 运维与收口
+
+对应第 7.2 节的整 Extent 搬迁和 ABR、第 7.3 节的兼容矩阵、第 21 节的 `ogbox`，以及第 23 节尚未对上测试的条目。
+
+`ogbox` 转储并校验每种图页。`cminer` 打印图 Redo。ABR 在重算校验和、写回之前核对图页身份，写回之后再核一次。实现整 Extent 搬迁。Epoch 接近回绕时做静默或退休。新的 Identity 或页面格式版本在全体可接管节点声明支持之前禁止写入。提供图段和图页的系统视图。
+
+验收：第 23 节的每一条都能指到一个通过的测试，或者标明属于第二期。人为改坏每种页的关键字段后，读取、`ogbox` 校验和 ABR 都拒绝写回。
+
+### 26.5 用例与里程碑
+
+| 用例 | 最早可对照参考答案的里程碑 | 依赖 |
+|---|---|---|
+| IS1、IS3、IS4、IS5、IC2、IC8 | M10 | 无 |
+| IS2 | M11 | `WITH`、`*0..` |
+| IS6 | M11 | `*0..` |
+| IS7 | M11 | `OPTIONAL MATCH`、`CASE` |
+| IC3、IC4、IC5、IC6、IC7、IC9、IC11 | M11 | `WITH`、`collect`、`UNWIND`、`CASE`、变长路径、模式谓词 |
+| IC12 | M11 | 并列边类型的 `*0..`、`collect` |
+| IC10 | M11 | `OPTIONAL MATCH`、列表推导、时间函数 |
+| IC1、IC13 | M11 | `shortestPath` |
+| IC14 | M11 | `allShortestPaths`、`reduce`、模式推导 |
+| INS2、INS3、INS5、INS8 | M5 | 先匹配两端，再创建一条边 |
+| INS1、INS4、INS6、INS7 | M11 | `UNWIND`、`WITH`、列表下标、一条语句同时建顶点和边 |
+| 全部 29 类对照参考答案 | M12 | — |
+
+表中依据是官方 Interactive v1 的 Cypher 原文。
+
+### 26.6 主要风险
+
+1. 并发和恢复不能只靠功能测试。M3–M9 每个里程碑都有崩溃恢复和并发用例，M14 再按第 23 节逐条对账。
+2. 图页的 CR 在 M4 第一次写成。晋升、换页和迁移期间旧快照读到什么，都由它决定。M4 写错会到 M6、M9 才暴露。
+3. M10 和 M11 合起来接近一个新的查询前端，是跑通 LDBC 的路径上最大的一块。
+4. 测试数据没有官方期望输出。参考答案的可信度来自两套独立实现彼此一致。
+5. 实现中发现与本文冲突时，先改本文再改代码。M1 用真实的 `pcr_itl_t` 大小复算页容量，数字不符时也按这个顺序处理。
+
+### 26.7 不在第一期
+
+第 22 节的第二期和后续保持不变：Placement 在线迁移、多写路由、事务快照与最终一致的完善、Schema 在线回填、顶点段高水位以下的空槽回收、向量起点和边过滤、基于统计的移动计算、分区键重建、自动切图、压缩邻接格式，以及第 17.6 节没有列入的 OpenCypher。
