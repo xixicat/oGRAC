@@ -59,7 +59,7 @@
 | 原型与内核构建 | `BUILD.bazel` 只保留 `graph/knl_graph_id.c`。CMake 的 `aux_source_directory(.../graph)` 因此只编译 ID 编解码。重编后的 `ogracd` 和 `libogkernel.a` 没有 `snb_` 符号。 |
 | 原型的编译 | `pkg/test/ldbc_snb/run.sh` 用真实 `securec.h` 编译 `ref/` 下的原型，独立进程退出码 0。没有链进 `ogracd`。 |
 | 原型的检查强度 | IC1 用独立的 1/2/3 跳展开对照 BFS 距离；IC2、IC9 查日期上界；IC3/4/5/7/8/10/11 排序后验证自己的排序；IC6、IC12 只算不断言；IC13 只查长度不小于 -1；IC14 只走一条最短路，没有枚举全部最短路；IS1–IS7 多为存在性和排序检查。没有任何一条对照过期望结果。 |
-| 结果参考答案 | LDBC 测试数据不带期望输出。早先 Python 版里 IC1、IC2、IC8、IC9 的 DuckDB 对照随该文件一起删除了。当前仓库里没有 oracle。 |
+| 结果参考答案 | `pkg/test/ldbc_snb/golden/` 已写入。官方 SQL 与 `ref/snb_golden.c` 在初始、更新后两个时点全部一致：33263 和 43615，差异数 0。裁决在 `golden/rulings.txt`。这还不是 `ogracd` 的执行结果。 |
 | 规格 §7–§17 的落地 | 除 ID 编解码外都没有实现。`knl_page.h` 的页类型止于 `PAGE_TYPE_PUNCH_PAGE = 21`；`knl_log_type.h` 没有 200–239 区间；`pkg/src/ogsql/cypher/` 不存在；没有 `SYS_GRAPH*` 系统表。 |
 | 构建环境 | `platform/huawei_security/include/securec.h` 在本机存在（被 `.gitignore` 忽略）。M0 增量重编了 `ogkernel`、`ogracd` 和 `knl_graph_id_test`。整套 SQL 回归 `do_all_test.sh` 还没有跑。 |
 | PR 描述 | [PR #3](https://github.com/xixicat/oGRAC/pull/3) 原描述写了「每个顶点和边都经过 ID 编码分配」「33263 checks」和「缺 `securec.h`」，三处都不准确，随本次提交改正。 |
@@ -194,7 +194,7 @@ M7–M9 只依赖 M6，可以与 M10–M12 并行推进；M13 依赖 M3–M9 全
 - [ ] 跑通完整构建：`cd build && sh Makefile.sh make_ograc_pkg_test`（README 记载的一体化目标），记录产物和失败点。`run.sh` 的桩 `securec.h` 删除，改用 `platform/huawei_security/include`。
 - [ ] 新增 gtest 目标 `knl_graph_test`，把 `graph_id_test.c` 改写成 `graph_id_test.cpp` 接入，并加入 `CI/script/Dev_unit_test.sh`。
 - [ ] 跑通现有回归：`bash pkg/test/og_regress/do_all_test.sh`，确认改动前的基线结果。
-- [ ] 建 oracle：用官方 `postgres/queries/` 的 SQL 生成 IC1–IC14、IS1–IS7 在「初始数据」和「应用全部更新后」两个时点的结果；修正原型里 IC14（全部最短路）、IC6、IC12、IC13 等检查缺失或语义不全的查询，让它输出同样格式的结果；两套逐条比对，一致的写入 `pkg/test/ldbc_snb/golden/`。
+- [x] 建 oracle：用官方 `postgres/queries/` 的 SQL 生成 IC1–IC14、IS1–IS7 在「初始数据」和「应用全部更新后」两个时点的结果；修正原型里 IC14（全部最短路）、IC6、IC12、IC13 等检查缺失或语义不全的查询，让它输出同样格式的结果；两套逐条比对，一致的写入 `pkg/test/ldbc_snb/golden/`。
 - [ ] 改正 PR 描述中不准确的表述。
 
 **验收**

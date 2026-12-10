@@ -1,0 +1,39 @@
+{
+  "query": "interactive-complex-7",
+  "snapshot": "initial",
+  "columns": [
+    "p_personid",
+    "p_firstname",
+    "p_lastname",
+    "l_creationdate",
+    "m_messageid",
+    "coalesce",
+    "minuteslatency",
+    "isnew"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "8796093022238"
+      },
+      "rows": [
+        [
+          8796093022390,
+          "Abdullah",
+          "Koksal",
+          1286435377950,
+          274877916952,
+          "photo274877916952.jpg",
+          7356,
+          0
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "8796093022452"
+      },
+      "rows": []
+    }
+  ]
+}

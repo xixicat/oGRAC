@@ -85,4 +85,4 @@ bash pkg/test/og_regress/do_all_test.sh
 
 仍按第 26.1 节。第一套用官方 `postgres/queries/` 的 SQL。第二套是 `pkg/test/ldbc_snb/ref/` 里的原型，先补上它现在缺失的结果输出，包括 IC14 的全部最短路。两套一致才写入 `pkg/test/ldbc_snb/golden/`。这一步完成前，M0 不算验收通过，不开始 M1 的生产代码。
 
-当前测试数据的 `substitution_parameters` 每个查询只有约两行参数，不是大规模扫描。
+- [x] 两套已对照并写入 `pkg/test/ldbc_snb/golden/`。初始 33263 条、更新后 43615 条，一致 76878，差异 0。裁决在 `golden/rulings.txt`。短查询没有官方参数文件，对图里每个人员、每条消息各跑一次。M0 仍要等 Task 3 的回归结果，之后才开始 M1。

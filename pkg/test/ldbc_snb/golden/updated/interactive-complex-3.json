@@ -1,0 +1,34 @@
+{
+  "query": "interactive-complex-3",
+  "snapshot": "updated",
+  "columns": [
+    "p_personid",
+    "p_firstname",
+    "p_lastname",
+    "ct1",
+    "ct2",
+    "totalcount"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "6597069766734",
+        "startDate": "1275350400000",
+        "durationDays": "28",
+        "countryXName": "Sweden",
+        "countryYName": "Kazakhstan"
+      },
+      "rows": []
+    },
+    {
+      "params": {
+        "personId": "6597069766763",
+        "startDate": "1275350400000",
+        "durationDays": "28",
+        "countryXName": "Hungary",
+        "countryYName": "Yemen"
+      },
+      "rows": []
+    }
+  ]
+}

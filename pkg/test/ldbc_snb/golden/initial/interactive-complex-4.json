@@ -1,0 +1,104 @@
+{
+  "query": "interactive-complex-4",
+  "snapshot": "initial",
+  "columns": [
+    "t_name",
+    "postcount"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "4398046511333",
+        "startDate": "1275350400000",
+        "durationDays": "29"
+      },
+      "rows": [
+        [
+          "George_Frideric_Handel",
+          1
+        ],
+        [
+          "George_Harrison",
+          1
+        ],
+        [
+          "Highway_61_Revisited",
+          1
+        ],
+        [
+          "Jean-Paul_Sartre",
+          1
+        ],
+        [
+          "Joan_Crawford",
+          1
+        ],
+        [
+          "Michelangelo",
+          1
+        ],
+        [
+          "Scream_Childhood",
+          1
+        ],
+        [
+          "Stevie_Wonder",
+          1
+        ],
+        [
+          "Ulysses_S._Grant",
+          1
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "10995116277918",
+        "startDate": "1285891200000",
+        "durationDays": "31"
+      },
+      "rows": [
+        [
+          "Marin_Čilić",
+          4
+        ],
+        [
+          "Tunku_Abdul_Rahman",
+          2
+        ],
+        [
+          "50_Cent",
+          1
+        ],
+        [
+          "Aleister_Crowley",
+          1
+        ],
+        [
+          "Alexander_the_Great",
+          1
+        ],
+        [
+          "Ariel_Sharon",
+          1
+        ],
+        [
+          "Assyria",
+          1
+        ],
+        [
+          "Bye_Bye_Beautiful",
+          1
+        ],
+        [
+          "Cryptic_Writings",
+          1
+        ],
+        [
+          "French_First_Republic",
+          1
+        ]
+      ]
+    }
+  ]
+}

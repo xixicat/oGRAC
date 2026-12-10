@@ -1,0 +1,42 @@
+{
+  "query": "interactive-complex-13",
+  "snapshot": "initial",
+  "columns": [
+    "max"
+  ],
+  "cases": [
+    {
+      "params": {
+        "person1Id": "8796093022357",
+        "person2Id": "8796093022390"
+      },
+      "rows": [
+        [
+          2
+        ]
+      ]
+    },
+    {
+      "params": {
+        "person1Id": "8796093022390",
+        "person2Id": "8796093022357"
+      },
+      "rows": [
+        [
+          2
+        ]
+      ]
+    },
+    {
+      "params": {
+        "person1Id": "3279",
+        "person2Id": "3280"
+      },
+      "rows": [
+        [
+          -1
+        ]
+      ]
+    }
+  ]
+}
