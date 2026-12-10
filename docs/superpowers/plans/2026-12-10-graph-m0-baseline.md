@@ -90,10 +90,12 @@ bash pkg/test/og_regress/do_all_test.sh
 - `og_withas` 是包内服务端返回的 `OG-00027`（Stack depth limit exceeded）。`og_nanvl_remainder_a` 是包内服务端打出 `-nan`，期望文件是 `nan`。两处都不是图页代码。
 - `git diff master...HEAD` 不涉及这 8 条用例、它们的期望输出、`pkg/src/common/cm_util.c` 和 `pkg/test/og_regress`。
 
-这 8 条留在回归记录里，不改测试，也不改设计。M0 仍未验收：回归没有对着本分支编出的 `ogracd` 跑过。
+这 8 条留在回归记录里，不改测试，也不改设计。
+
+2026-12-10 15:46（Asia/Shanghai）用本分支当天编出的 `ogracd` 又跑了一次。安装路径 `/home/regress/og_regress/install/bin/ogracd` 的 BuildID 是 `5ee60c7780fbd2134f6511e8f9053d622abad243`，sha256 与 `/workspace/output/bin/ogracd` 相同，不是 2026-10-28 的包。`og_schedule_part1` 79 通过、8 失败，`og_schedule_part2` 201 通过、0 失败，合计 280 通过。失败名字和差异内容与上面 8 条相同，没有新增失败。细节在 `2026-12-10-graph-m1-persistent-layout.md` 的回归记录。
 
 ### Task 4: 参考答案
 
 仍按第 26.1 节。第一套用官方 `postgres/queries/` 的 SQL。第二套是 `pkg/test/ldbc_snb/ref/` 里的原型，先补上它现在缺失的结果输出，包括 IC14 的全部最短路。两套一致才写入 `pkg/test/ldbc_snb/golden/`。这一步完成前，M0 不算验收通过，不开始 M1 的生产代码。
 
-- [x] 两套已对照并写入 `pkg/test/ldbc_snb/golden/`。初始 33263 条、更新后 43615 条，一致 76878，差异 0。裁决在 `golden/rulings.txt`。短查询没有官方参数文件，对图里每个人员、每条消息各跑一次。M0 仍要等 Task 3 的回归结果，之后才开始 M1。
+- [x] 两套已对照并写入 `pkg/test/ldbc_snb/golden/`。初始 33263 条、更新后 43615 条，一致 76878，差异 0。裁决在 `golden/rulings.txt`。短查询没有官方参数文件，对图里每个人员、每条消息各跑一次。Task 3 的回归已对着本分支 `ogracd` 跑完，结果与既有 8 条失败相同。
