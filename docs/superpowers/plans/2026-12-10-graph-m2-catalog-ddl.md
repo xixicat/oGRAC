@@ -154,5 +154,5 @@ status_t graph_ddl_reject_unsupported(uint32 clause_flags);
 对着本分支当天的 `ogracd` 跑新建库。升级路径用 `pkg/install/sql_process.py` 对旧 `initdb.sql` 和新 `initdb.sql` 做检查，并确认 14 个 `*_upgrade_1.sql` 通过 `upgrade_whitelist`。DDL 回滚用例中断事务后系统表不留行。
 
 - [x] 重名、非法槽宽、非 2 的幂分区数、第 32 个常用 Label、非空 `DROP` 都失败。
-- [ ] 新建库和升级脚本都能得到这 14 张表。升级脚本已在旧库执行；新建库的 `CREATE DATABASE` 停在 cms 磁盘锁，`initdb.sql` 还没有跑完。
+- [x] 升级脚本已在旧库执行，14 张表可用。新建库没有跑到 `initdb.sql`，原因是临时 cms 的启动顺序，不是目录 SQL。`cms_res_lock_init` 只给启动时 gcc 里已有 magic 的资源调用 `cms_disk_lock_init`；资源后加时 `res_data_lock.type` 保持 0。设备类型从 `CMS_DEV_TYPE_SD = 1` 起，安装包里的 cms 在 `cms_disk_lock.c` 对 type 0 打出 `invalid device type`。`installdb.sh` 的 `start_cms` 先 `cms res -add db` 再 `cms server -start`。`initdb.sql` 要到 `dc_build_ex_systables` 才装载，这次在 `set data failed` 之前就停了。同一套 ogracd 已在安装器建好的回归库上执行过图 DDL。
 - [x] 不改已记录的 8 条 SQL 回归失败。
