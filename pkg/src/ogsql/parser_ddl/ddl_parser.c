@@ -1121,6 +1121,13 @@ status_t sql_parse_ddl(sql_stmt_t *stmt, word_t *leader_word)
                 status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
             }
             break;
+        case KEY_WORD_GRAPH:
+            if (!g_instance->sql.use_bison_parser) {
+                status = sql_parse_graph_io(stmt);
+            } else {
+                status = raw_parser(stmt, sql_current_parse_text(stmt), &stmt->context->entry);
+            }
+            break;
         default:
             if (!g_instance->sql.use_bison_parser) {
                 status = sql_parse_ddl_alter(stmt);

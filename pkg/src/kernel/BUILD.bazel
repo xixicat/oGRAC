@@ -33,6 +33,7 @@ cc_library (
         "graph/knl_graph_def.c",
         "graph/knl_graph_extent.c",
         "graph/knl_graph_redo.c",
+        "graph/knl_graph_segment.c",
         "graph/knl_graph_id.c",
         "graph/knl_graph_layout.c",
         "buffer/pcr_pool.c",

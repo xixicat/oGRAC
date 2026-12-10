@@ -26,6 +26,7 @@
 #define __KNL_GRAPH_REDO_H__
 
 #include "knl_log.h"
+#include "knl_graph_persistent.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,23 +34,17 @@ extern "C" {
 
 typedef struct st_rd_graph_format_page {
     page_id_t page_id;
-    uint32 logical_page_no;
-    uint32 base_logical_extent_no;
-    uint32 chunk_epoch;
-    uint8 level;
-    uint8 format_version;
-    uint16 page_generation;
+    uint32 extent_size;
+    uint8 page_type;
+    uint8 reserved[3];
+    uint32 body_size;
 } rd_graph_format_page_t;
 
 typedef struct st_rd_graph_extent_publish {
     page_id_t page_id;
-    uint32 physical_page;
-    uint16 physical_file;
-    uint16 page_generation;
-    uint32 ref_epoch;
-    uint32 logical_extent_no;
-    uint16 page_count;
-    uint16 flags;
+    graph_mapping_page_ref_t root;
+    uint32 next_logical_page_no;
+    uint32 allocated_page_count;
 } rd_graph_extent_publish_t;
 
 void rd_graph_format_page(knl_session_t *session, log_entry_t *log);

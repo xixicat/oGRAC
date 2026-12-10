@@ -25,49 +25,82 @@
 #include "knl_graph_redo.h"
 
 #include "knl_common.h"
+#include "knl_session.h"
+#include "knl_context.h"
+#include "knl_space_base.h"
 
 #include <stdio.h>
 
-static void replay_onto_page(knl_session_t *session, log_entry_t *log, uint16 expect)
+void rd_graph_format_page(knl_session_t *session, log_entry_t *log)
 {
+    rd_graph_format_page_t *redo = NULL;
+    page_head_t *page = NULL;
+    uint32 payload;
+    char *body = NULL;
     errno_t ret;
-    uint16 payload;
 
     if (session == NULL || session->curr_page == NULL || log == NULL || log->size < LOG_ENTRY_SIZE) {
         return;
     }
-    payload = (uint16)(log->size - LOG_ENTRY_SIZE);
-    if (payload != expect) {
+    payload = (uint32)log->size - LOG_ENTRY_SIZE;
+    if (payload < sizeof(rd_graph_format_page_t)) {
         return;
     }
-    ret = memcpy_sp((char *)session->curr_page + PAGE_HEAD_SIZE, expect, log->data, expect);
+    redo = (rd_graph_format_page_t *)log->data;
+    if (redo->body_size > payload - sizeof(rd_graph_format_page_t) ||
+        redo->body_size > PAGE_VALID_SIZE(session)) {
+        return;
+    }
+    page = (page_head_t *)session->curr_page;
+    page_init(session, page, redo->page_id, (page_type_t)redo->page_type);
+    page->ext_size = spc_ext_id_by_size(redo->extent_size);
+    body = log->data + sizeof(rd_graph_format_page_t);
+    ret = memcpy_sp((char *)page + PAGE_HEAD_SIZE, PAGE_VALID_SIZE(session), body, redo->body_size);
     knl_securec_check(ret);
-}
-
-void rd_graph_format_page(knl_session_t *session, log_entry_t *log)
-{
-    replay_onto_page(session, log, (uint16)sizeof(rd_graph_format_page_t));
 }
 
 void print_graph_format_page(log_entry_t *log)
 {
     rd_graph_format_page_t *redo = (rd_graph_format_page_t *)log->data;
 
-    (void)printf("graph format page %u-%u, logical %u, base %u, level %u, generation %u\n",
-        (uint32)redo->page_id.file, redo->page_id.page, redo->logical_page_no, redo->base_logical_extent_no,
-        (uint32)redo->level, (uint32)redo->page_generation);
+    (void)printf("graph format page %u-%u, type %u, body %u\n", (uint32)redo->page_id.file, redo->page_id.page,
+        (uint32)redo->page_type, redo->body_size);
 }
 
 void rd_graph_extent_publish(knl_session_t *session, log_entry_t *log)
 {
-    replay_onto_page(session, log, (uint16)sizeof(rd_graph_extent_publish_t));
+    rd_graph_extent_publish_t *redo = NULL;
+    page_head_t *page = NULL;
+    graph_segment_head_t *head = NULL;
+    uint32 payload;
+    errno_t ret;
+
+    if (session == NULL || session->curr_page == NULL || log == NULL || log->size < LOG_ENTRY_SIZE) {
+        return;
+    }
+    payload = (uint32)log->size - LOG_ENTRY_SIZE;
+    if (payload < sizeof(rd_graph_extent_publish_t)) {
+        return;
+    }
+    redo = (rd_graph_extent_publish_t *)log->data;
+    page = (page_head_t *)session->curr_page;
+    if ((uint32)PAGE_HEAD_SIZE + sizeof(graph_page_identity_t) + sizeof(graph_segment_head_t) > PAGE_VALID_SIZE(session)) {
+        return;
+    }
+    head = (graph_segment_head_t *)((char *)page + PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
+    ret = memcpy_sp(&head->extent_map_root, sizeof(head->extent_map_root), &redo->root, sizeof(redo->root));
+    knl_securec_check(ret);
+    head->next_logical_page_no = redo->next_logical_page_no;
+    head->allocated_page_count = redo->allocated_page_count;
 }
 
 void print_graph_extent_publish(log_entry_t *log)
 {
     rd_graph_extent_publish_t *redo = (rd_graph_extent_publish_t *)log->data;
+    page_id_t root;
 
-    (void)printf("graph extent publish page %u-%u, physical %u-%u, extent %u, pages %u, flags %u\n",
-        (uint32)redo->page_id.file, redo->page_id.page, (uint32)redo->physical_file, redo->physical_page,
-        redo->logical_extent_no, (uint32)redo->page_count, (uint32)redo->flags);
+    root = AS_PAGID(redo->root.physical_page_id);
+    (void)printf("graph extent publish page %u-%u, root %u-%u, epoch %u, generation %u, next %u, allocated %u\n",
+        (uint32)redo->page_id.file, redo->page_id.page, (uint32)root.file, root.page, redo->root.ref_epoch,
+        (uint32)redo->root.page_generation, redo->next_logical_page_no, redo->allocated_page_count);
 }

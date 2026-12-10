@@ -308,6 +308,7 @@ static bool32 sql_diag_is_ddl_bison(key_wid_t word_id)
         case KEY_WORD_REVOKE:
         case KEY_WORD_ANALYZE:
         case KEY_WORD_USE:
+        case KEY_WORD_GRAPH:
             return OG_TRUE;
         default:
             return OG_FALSE;
@@ -726,6 +727,7 @@ lang_type_t sql_diag_lang_type(sql_stmt_t *stmt, sql_text_t *sql, word_t *leader
         case KEY_WORD_REVOKE:
         case KEY_WORD_ANALYZE:
         case KEY_WORD_USE:
+        case KEY_WORD_GRAPH:
             return LANG_DDL;
         case KEY_WORD_ALTER:
             return sql_diag_alter_type(stmt);

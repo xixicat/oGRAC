@@ -64,6 +64,9 @@ typedef struct st_graph_ddl_def {
     graph_prop_def_t props[GRAPH_MAX_PROPS];
     uint32 part_key_count;
     char part_keys[GRAPH_MAX_PART_KEYS][GRAPH_NAME_LEN];
+    uint32 map_extent_no;
+    uint32 map_partition;
+    uint8 map_kind;
 } graph_ddl_def_t;
 
 status_t knl_create_graph(knl_handle_t session, graph_ddl_def_t *def);
@@ -75,6 +78,8 @@ status_t knl_drop_vertex_type(knl_handle_t session, graph_ddl_def_t *def);
 status_t knl_drop_label(knl_handle_t session, graph_ddl_def_t *def);
 status_t knl_drop_edge_type(knl_handle_t session, graph_ddl_def_t *def);
 status_t knl_use_graph(knl_handle_t session, graph_ddl_def_t *def, uint32 *graph_id);
+status_t knl_graph_write_extent(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_graph_read_page(knl_handle_t session, graph_ddl_def_t *def);
 
 #ifdef __cplusplus
 }
