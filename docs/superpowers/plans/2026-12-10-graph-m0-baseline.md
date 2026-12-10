@@ -81,6 +81,8 @@ bash pkg/test/og_regress/do_all_test.sh
 
 这次改动只从内核拿掉两个未被其它内核文件引用的源文件。回归结果应与挪文件之前一致。若环境起不来，记录失败点，不把失败说成回归通过。
 
+2026-12-10 15:23（Asia/Shanghai）在这台机器上跑了 `sudo bash pkg/test/og_regress/do_all_test.sh`，耗时 3 分 7 秒，退出码 1。`regress_output/test_result.txt` 是 `Test Result: ERROR`。280 条 `:  OK`，8 条用例失败：`og_resource_manager`、`og_withas`、`bison_parser_1`、`bison_parser_2`、`bison_parser_dcl`、`bison_sys_param_all`、`bison_parser_ddl`、`og_nanvl_remainder_a`。脚本在 `pass_build` 为空时不重新编译，装的是已有的 `oGRAC-DATABASE-OPENEULER2203-64bit` 包，不是本分支刚编出的 `ogracd`。因此这 8 条失败是这台机器上现成安装包的结果，不能算成 M0 挪文件引入的回归，也不能算 M0 验收通过。
+
 ### Task 4: 参考答案
 
 仍按第 26.1 节。第一套用官方 `postgres/queries/` 的 SQL。第二套是 `pkg/test/ldbc_snb/ref/` 里的原型，先补上它现在缺失的结果输出，包括 IC14 的全部最短路。两套一致才写入 `pkg/test/ldbc_snb/golden/`。这一步完成前，M0 不算验收通过，不开始 M1 的生产代码。

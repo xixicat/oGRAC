@@ -61,7 +61,7 @@
 | 原型的检查强度 | IC1 用独立的 1/2/3 跳展开对照 BFS 距离；IC2、IC9 查日期上界；IC3/4/5/7/8/10/11 排序后验证自己的排序；IC6、IC12 只算不断言；IC13 只查长度不小于 -1；IC14 只走一条最短路，没有枚举全部最短路；IS1–IS7 多为存在性和排序检查。没有任何一条对照过期望结果。 |
 | 结果参考答案 | `pkg/test/ldbc_snb/golden/` 已写入。官方 SQL 与 `ref/snb_golden.c` 在初始、更新后两个时点全部一致：33263 和 43615，差异数 0。裁决在 `golden/rulings.txt`。这还不是 `ogracd` 的执行结果。 |
 | 规格 §7–§17 的落地 | 除 ID 编解码外都没有实现。`knl_page.h` 的页类型止于 `PAGE_TYPE_PUNCH_PAGE = 21`；`knl_log_type.h` 没有 200–239 区间；`pkg/src/ogsql/cypher/` 不存在；没有 `SYS_GRAPH*` 系统表。 |
-| 构建环境 | `platform/huawei_security/include/securec.h` 在本机存在（被 `.gitignore` 忽略）。M0 增量重编了 `ogkernel`、`ogracd` 和 `knl_graph_id_test`。整套 SQL 回归 `do_all_test.sh` 还没有跑。 |
+| 构建环境 | `platform/huawei_security/include/securec.h` 在本机存在（被 `.gitignore` 忽略）。M0 增量重编了 `ogkernel`、`ogracd` 和 `knl_graph_id_test`。`do_all_test.sh` 已跑，退出码 1：280 条通过、8 条失败。脚本没有重编，装的是现成安装包。 |
 | PR 描述 | [PR #3](https://github.com/xixicat/oGRAC/pull/3) 原描述写了「每个顶点和边都经过 ID 编码分配」「33263 checks」和「缺 `securec.h`」，三处都不准确，随本次提交改正。 |
 
 ## 2. 规格之外需要定的事
