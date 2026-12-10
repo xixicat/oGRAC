@@ -84,4 +84,11 @@ Identity 只接受 version 1 且 `identity_bytes` 24。Format Version 只注册 
 新枚举从 22 到 28，`PAGE_TYPE_COUNT` 为 29。备份代码用 `page->type > PAGE_TYPE_COUNT` 判断损坏，因此 22–28 不会被当成坏页，比较本身不用改。`rcy_page_names` 原来没有 PUNCH 这一项，补上 PUNCH 和七个图页名字，长度等于 `PAGE_TYPE_COUNT`。
 
 - [x] 增量编译 `ogkernel`、`ogserver`、`ogbox`，并链接 `ogracd`。
-- [x] 运行 `knl_graph_layout_test` 和已有的 `knl_graph_id_test`。两条都打印 passed。SQL 回归仍没有对着本分支的 `ogracd` 跑，M1 的「现有回归保持不变」这一条还没验收。
+- [x] 运行 `knl_graph_layout_test` 和已有的 `knl_graph_id_test`。两条都打印 passed。
+- [x] 现有回归对着本分支 2026-12-10 的 `ogracd` 跑过一次，结果与 2026-10-28 安装包上记下的 8 条既有失败相同，没有新增失败。
+
+### 回归记录
+
+2026-12-10 15:46（Asia/Shanghai）跑完 `sudo bash pkg/test/og_regress/do_all_test.sh`，退出码 1。装进 `/home/regress/og_regress/install/bin/ogracd` 的是本分支当天编出的服务端，不是 2026-10-28 的安装包：BuildID `5ee60c7780fbd2134f6511e8f9053d622abad243`，sha256 `810d8d2068ae0c0e8e23385b800f8171bffc1cc486fa174bcf1be0249d5ba57a`，与 `/workspace/output/bin/ogracd` 一致。该二进制的编译时间是 2026-12-10 15:37（Asia/Shanghai）。
+
+`og_schedule_part1` 79 条通过、8 条失败；`og_schedule_part2` 201 条通过、0 条失败。合计 280 条通过。失败仍是这 8 条，没有别的：`og_resource_manager`、`og_withas`、`bison_parser_1`、`bison_parser_2`、`bison_parser_dcl`、`bison_sys_param_all`、`bison_parser_ddl`、`og_nanvl_remainder_a`。差异内容与上次记录相同：6 条是 `SQL CONTAINS:`，`og_withas` 是 `OG-00027`，`og_nanvl_remainder_a` 是 `-nan` 对 `nan`。这 8 条不改。页类型枚举扩大之后没有多出失败用例。

@@ -193,7 +193,7 @@ M7–M9 只依赖 M6，可以与 M10–M12 并行推进；M13 依赖 M3–M9 全
 - [x] 按 D1 把原型移到 `pkg/test/ldbc_snb/ref/`，从 `pkg/src/kernel/BUILD.bazel` 删除两行；`pkg/src/kernel/graph/` 只留 `knl_graph_id.{h,c}`。
 - [ ] 跑通完整构建：`cd build && sh Makefile.sh make_ograc_pkg_test`（README 记载的一体化目标），记录产物和失败点。`run.sh` 的桩 `securec.h` 删除，改用 `platform/huawei_security/include`。
 - [ ] 新增 gtest 目标 `knl_graph_test`，把 `graph_id_test.c` 改写成 `graph_id_test.cpp` 接入，并加入 `CI/script/Dev_unit_test.sh`。
-- [ ] 跑通现有回归：`bash pkg/test/og_regress/do_all_test.sh`，确认改动前的基线结果。2026-12-10 15:23（Asia/Shanghai）的那次跑的是 2026-10-28 安装包，8 条失败是该包上的既有失败（见 `2026-12-10-graph-m0-baseline.md` Task 3），不是本分支内核改动。M0 仍要等对着本分支编出的 `ogracd` 再跑一次。
+- [x] 跑通现有回归：`bash pkg/test/og_regress/do_all_test.sh`。2026-12-10 15:23（Asia/Shanghai）的那次跑的是 2026-10-28 安装包，8 条失败是该包上的既有失败。2026-12-10 15:46（Asia/Shanghai）对着本分支当天的 `ogracd`（BuildID `5ee60c77`）又跑一次：280 条通过，失败仍是那 8 条，没有新增。见 `2026-12-10-graph-m1-persistent-layout.md`。
 - [x] 建 oracle：用官方 `postgres/queries/` 的 SQL 生成 IC1–IC14、IS1–IS7 在「初始数据」和「应用全部更新后」两个时点的结果；修正原型里 IC14（全部最短路）、IC6、IC12、IC13 等检查缺失或语义不全的查询，让它输出同样格式的结果；两套逐条比对，一致的写入 `pkg/test/ldbc_snb/golden/`。
 - [ ] 改正 PR 描述中不准确的表述。
 
@@ -219,7 +219,7 @@ M7–M9 只依赖 M6，可以与 M10–M12 并行推进；M13 依赖 M3–M9 全
 
 **测试**（`knl_graph_test`）每个结构的 `sizeof` 和关键字段 `offsetof`；8KB 下 48B 顶点槽 164 个、64B 顶点槽 123 个、40B 边槽 196 个；16KB、32KB 各档，边槽算出超过 256 时截为 256；位图偏移与 `align8`；尾部保留位；Identity 的 `identity_bytes` 边界和未知版本拒绝；未注册的 Format Version 拒绝。
 
-**验收** 测试全过；完整构建通过；现有回归无变化（新页类型只是枚举值）。
+**验收** 测试全过；完整构建通过；现有回归无变化（新页类型只是枚举值）。2026-12-10 15:46（Asia/Shanghai）对着本分支 `ogracd` 的那次回归满足这一条：280 通过，失败仍是已记录的 8 条。
 
 **风险** `pcr_itl_t` 的大小来自 `knl_tran_persistent.h`，容量数字必须用真实 `sizeof` 复算，与规格 §7.1 给的数字不一致时回头修规格。
 
