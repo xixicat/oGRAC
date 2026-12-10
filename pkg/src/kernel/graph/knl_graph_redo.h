@@ -75,6 +75,15 @@ typedef struct st_rd_graph_update_bytes {
     uint16 size;
 } rd_graph_update_bytes_t;
 
+typedef struct st_rd_graph_free_dir {
+    page_id_t page_id;
+    uint32 logical_page;
+    uint16 entry_count;
+    uint16 flags;
+    uint8 kind;
+    uint8 reserved[3];
+} rd_graph_free_dir_t;
+
 typedef struct st_undo_graph_alloc {
     uint16 slot_id;
     uint16 slot_size;
@@ -97,6 +106,8 @@ void rd_graph_undo_alloc(knl_session_t *session, log_entry_t *log);
 void print_graph_undo_alloc(log_entry_t *log);
 void rd_graph_update_bytes(knl_session_t *session, log_entry_t *log);
 void print_graph_update_bytes(log_entry_t *log);
+void rd_graph_free_dir(knl_session_t *session, log_entry_t *log);
+void print_graph_free_dir(log_entry_t *log);
 void graph_undo_alloc_slot(knl_session_t *session, undo_row_t *row, undo_page_t *page, int32 slot);
 void graph_undo_update_bytes(knl_session_t *session, undo_row_t *row, undo_page_t *page, int32 slot);
 

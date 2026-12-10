@@ -28,6 +28,7 @@
 #include "cm_lex.h"
 #include "cm_text.h"
 #include "cm_error.h"
+#include <string.h>
 
 static status_t graph_copy_word(word_t *word, char *dst, uint32 dst_size)
 {
@@ -784,12 +785,145 @@ status_t sql_parse_create_vertex_pattern(sql_stmt_t *stmt, word_t *word)
     return OG_SUCCESS;
 }
 
+static status_t graph_take_key(graph_ddl_def_t *def, char *type_name, char *key)
+{
+    uint32 i;
+    const char *value = NULL;
+
+    OG_RETURN_IFERR(graph_copy_span(type_name, GRAPH_NAME_LEN, def->object_name, (uint32)strlen(def->object_name)));
+    for (i = 0; i < def->prop_count; i++) {
+        if (cm_str_equal_ins(def->props[i].name, "id")) {
+            value = def->props[i].value;
+            break;
+        }
+    }
+    if (value == NULL && def->prop_count > 0) {
+        value = def->props[0].value;
+    }
+    if (value == NULL) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "vertex id expected");
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(graph_copy_span(key, GRAPH_NAME_LEN, value, (uint32)strlen(value)));
+    def->prop_count = 0;
+    def->object_name[0] = '\0';
+    return OG_SUCCESS;
+}
+
+static status_t graph_scan_edge_body(const char *text, uint32 len, graph_ddl_def_t *def)
+{
+    const char *cursor = text;
+    const char *end = text + len;
+    const char *start;
+    char wrapped[GRAPH_NAME_LEN * 4];
+    uint32 body;
+
+    cursor = graph_skip_space(cursor, end);
+    while (cursor < end && *cursor != ':' && *cursor != '{' && *cursor != ' ') {
+        cursor++;
+    }
+    cursor = graph_skip_space(cursor, end);
+    if (cursor >= end || *cursor != ':') {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "edge type expected");
+        return OG_ERROR;
+    }
+    cursor = graph_skip_space(cursor + 1, end);
+    start = cursor;
+    while (cursor < end && *cursor != ' ' && *cursor != '{' && *cursor != '\n' && *cursor != '\r' && *cursor != '\t') {
+        cursor++;
+    }
+    {
+        uint32 type_len = (uint32)(cursor - start);
+        OG_RETURN_IFERR(graph_copy_span(def->object_name, GRAPH_NAME_LEN, start, type_len));
+        cursor = graph_skip_space(cursor, end);
+        if (cursor >= end) {
+            return OG_SUCCESS;
+        }
+        if (*cursor != '{') {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "edge properties expected");
+            return OG_ERROR;
+        }
+        body = (uint32)(end - cursor);
+        if (body + 3 >= sizeof(wrapped)) {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "edge pattern");
+            return OG_ERROR;
+        }
+        wrapped[0] = 'x';
+        wrapped[1] = ':';
+        wrapped[2] = 'T';
+        wrapped[3] = ' ';
+        memcpy(wrapped + 4, cursor, body);
+        wrapped[4 + body] = '\0';
+        def->object_name[0] = '\0';
+        OG_RETURN_IFERR(graph_scan_pattern(wrapped, 4 + body, def));
+        return graph_copy_span(def->object_name, GRAPH_NAME_LEN, start, type_len);
+    }
+}
+
+static status_t graph_parse_arrow(lex_t *lex, graph_ddl_def_t *def)
+{
+    bool32 saw = OG_FALSE;
+    bool32 inbound = OG_FALSE;
+    bool32 outbound = OG_FALSE;
+    const char *start = NULL;
+    uint32 length = 0;
+    char body[512];
+
+    OG_RETURN_IFERR(lex_try_fetch_bracket(lex, &(word_t){ 0 }, &saw));
+    (void)saw;
+    OG_RETURN_IFERR(lex_try_fetch_char(lex, '<', &inbound));
+    OG_RETURN_IFERR(lex_try_fetch_char(lex, '-', &saw));
+    if (!saw) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "edge arrow expected");
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(lex_try_fetch_char(lex, '[', &saw));
+    if (!saw) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "edge pattern expected");
+        return OG_ERROR;
+    }
+    start = lex->curr_text->str;
+    while (length < lex->curr_text->len && start[length] != ']') {
+        length++;
+    }
+    if (length >= lex->curr_text->len || length >= sizeof(body)) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "edge pattern");
+        return OG_ERROR;
+    }
+    memcpy(body, start, length);
+    body[length] = '\0';
+    (void)lex_skip(lex, length + 1);
+    OG_RETURN_IFERR(graph_scan_edge_body(body, length, def));
+    OG_RETURN_IFERR(lex_try_fetch_char(lex, '-', &saw));
+    if (!saw) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "edge arrow expected");
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(lex_try_fetch_char(lex, '>', &outbound));
+    if (inbound && outbound) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "edge direction");
+        return OG_ERROR;
+    }
+    if (inbound) {
+        def->edge_dir = 2;
+    } else if (outbound) {
+        def->edge_dir = 1;
+    } else {
+        def->edge_dir = 3;
+    }
+    OG_RETURN_IFERR(lex_try_fetch_bracket(lex, &(word_t){ 0 }, &saw));
+    return OG_SUCCESS;
+}
+
 status_t sql_parse_match_vertex(sql_stmt_t *stmt)
 {
     graph_ddl_def_t *def = NULL;
     lex_t *lex = stmt->session->lex;
     word_t word;
     bool32 has_as = OG_FALSE;
+    bool32 comma = OG_FALSE;
+    bool32 dash = OG_FALSE;
+    bool32 inbound = OG_FALSE;
 
     OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
     def->vertex_op = GRAPH_VERTEX_OP_MATCH;
@@ -799,6 +933,58 @@ status_t sql_parse_match_vertex(sql_stmt_t *stmt)
         return OG_ERROR;
     }
     OG_RETURN_IFERR(graph_scan_pattern(word.text.str, word.text.len, def));
+    {
+        LEX_SAVE(lex);
+        if (lex_try_fetch_char(lex, ',', &comma) != OG_SUCCESS) {
+            LEX_RESTORE(lex);
+            return OG_ERROR;
+        }
+        LEX_RESTORE(lex);
+    }
+    {
+        LEX_SAVE(lex);
+        if (lex_try_fetch_char(lex, '-', &dash) != OG_SUCCESS) {
+            LEX_RESTORE(lex);
+            return OG_ERROR;
+        }
+        LEX_RESTORE(lex);
+    }
+    {
+        LEX_SAVE(lex);
+        if (lex_try_fetch_char(lex, '<', &inbound) != OG_SUCCESS) {
+            LEX_RESTORE(lex);
+            return OG_ERROR;
+        }
+        LEX_RESTORE(lex);
+    }
+    if (comma || dash || inbound) {
+        OG_RETURN_IFERR(graph_take_key(def, def->src_name, def->src_key));
+        if (comma) {
+            word_t second;
+            OG_RETURN_IFERR(lex_try_fetch_char(lex, ',', &comma));
+            OG_RETURN_IFERR(lex_fetch(lex, &second));
+            if (second.type != WORD_TYPE_BRACKET) {
+                OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "vertex pattern expected");
+                return OG_ERROR;
+            }
+            OG_RETURN_IFERR(graph_scan_pattern(second.text.str, second.text.len, def));
+            OG_RETURN_IFERR(graph_take_key(def, def->dst_name, def->dst_key));
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "CREATE"));
+            def->vertex_op = GRAPH_VERTEX_OP_CREATE_EDGE;
+            OG_RETURN_IFERR(graph_parse_arrow(lex, def));
+            OG_RETURN_IFERR(lex_expected_end(lex));
+            stmt->context->entry = def;
+            stmt->context->type = OGSQL_TYPE_GRAPH_VERTEX;
+            return OG_SUCCESS;
+        }
+        def->vertex_op = GRAPH_VERTEX_OP_MATCH_EDGE;
+        OG_RETURN_IFERR(graph_parse_arrow(lex, def));
+        OG_RETURN_IFERR(lex_expected_fetch_word(lex, "RETURN"));
+        OG_RETURN_IFERR(graph_parse_return_prop(lex, def));
+        stmt->context->entry = def;
+        stmt->context->type = OGSQL_TYPE_GRAPH_VERTEX;
+        return OG_SUCCESS;
+    }
     OG_RETURN_IFERR(lex_try_fetch(lex, "AS", &has_as));
     if (has_as) {
         OG_RETURN_IFERR(lex_expected_fetch_word(lex, "OF"));

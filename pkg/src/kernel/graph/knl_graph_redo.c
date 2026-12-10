@@ -29,6 +29,8 @@
 #include "knl_context.h"
 #include "knl_space_base.h"
 #include "knl_graph_slot.h"
+#include "knl_graph_edgeimg.h"
+#include "knl_graph_freedir.h"
 #include "knl_buffer.h"
 #include "knl_undo.h"
 #include "cm_stack.h"
@@ -137,6 +139,12 @@ void rd_graph_alloc_slot(knl_session_t *session, log_entry_t *log)
         return;
     }
     cursor = log->data + sizeof(rd_graph_alloc_slot_t);
+    if (((page_head_t *)session->curr_page)->type == PAGE_TYPE_GRAPH_EDGE) {
+        (void)graph_edge_apply_alloc((uint8 *)session->curr_page, DEFAULT_PAGE_SIZE(session), redo->slot_id,
+            redo->free_hint, redo->used_slots, redo->itl_id, redo->itl_count, (uint8 *)cursor, redo->itl_bytes,
+            (uint8 *)cursor + redo->itl_bytes, redo->slot_size);
+        return;
+    }
     (void)graph_slot_apply_alloc((uint8 *)session->curr_page, DEFAULT_PAGE_SIZE(session), redo->slot_id,
         redo->free_hint, redo->used_slots, redo->itl_id, redo->itl_count, (uint8 *)cursor, redo->itl_bytes,
         (uint8 *)cursor + redo->itl_bytes, redo->slot_size);
@@ -167,6 +175,11 @@ void rd_graph_undo_alloc(knl_session_t *session, log_entry_t *log)
     redo = (rd_graph_undo_alloc_t *)log->data;
     need = (uint32)sizeof(rd_graph_undo_alloc_t) + redo->slot_size;
     if (redo->slot_size > payload || need > payload) {
+        return;
+    }
+    if (((page_head_t *)session->curr_page)->type == PAGE_TYPE_GRAPH_EDGE) {
+        (void)graph_edge_apply_undo((uint8 *)session->curr_page, DEFAULT_PAGE_SIZE(session), redo->slot_id,
+            redo->free_hint, redo->used_slots, (uint8 *)log->data + sizeof(rd_graph_undo_alloc_t), redo->slot_size);
         return;
     }
     (void)graph_slot_apply_undo((uint8 *)session->curr_page, DEFAULT_PAGE_SIZE(session), redo->slot_id,
@@ -212,6 +225,58 @@ void print_graph_update_bytes(log_entry_t *log)
         (uint32)redo->offset, (uint32)redo->size);
 }
 
+void rd_graph_free_dir(knl_session_t *session, log_entry_t *log)
+{
+    rd_graph_free_dir_t *redo = NULL;
+    page_head_t *page = NULL;
+    uint32 payload;
+
+    if (session == NULL || session->curr_page == NULL || log == NULL) {
+        return;
+    }
+    payload = graph_redo_payload(log);
+    if (payload < sizeof(rd_graph_free_dir_t)) {
+        return;
+    }
+    redo = (rd_graph_free_dir_t *)log->data;
+    page = (page_head_t *)session->curr_page;
+    if (page->type == PAGE_TYPE_GRAPH_FREE_DIR) {
+        graph_free_dir_header_t *header =
+            (graph_free_dir_header_t *)((char *)page + PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
+        uint32 *items = (uint32 *)((char *)header + sizeof(*header));
+
+        if (header->page_role == GRAPH_FREE_ROLE_STACK && redo->entry_count <= header->entry_capacity) {
+            if (redo->logical_page != 0xFFFFFFFFU && redo->entry_count > 0) {
+                items[redo->entry_count - 1u] = redo->logical_page;
+            }
+            header->entry_count = redo->entry_count;
+        }
+        return;
+    }
+    if (page->type == PAGE_TYPE_GRAPH_EDGE) {
+        graph_edge_page_header_t *header = graph_edge_header((uint8 *)page, DEFAULT_PAGE_SIZE(session));
+
+        if (header != NULL) {
+            header->flags = redo->flags;
+        }
+        return;
+    }
+    if (page->type == PAGE_TYPE_GRAPH_ADJ_DIR) {
+        graph_adj_dir_page_header_t *header =
+            (graph_adj_dir_page_header_t *)((char *)page + PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
+
+        header->flags = (uint8)redo->flags;
+    }
+}
+
+void print_graph_free_dir(log_entry_t *log)
+{
+    rd_graph_free_dir_t *redo = (rd_graph_free_dir_t *)log->data;
+
+    (void)printf("graph free dir page %u-%u logical %u count %u flags %u\n", (uint32)redo->page_id.file,
+        redo->page_id.page, redo->logical_page, (uint32)redo->entry_count, (uint32)redo->flags);
+}
+
 static page_id_t graph_undo_page_id(undo_row_t *row)
 {
     page_id_t page_id;
@@ -243,7 +308,55 @@ void graph_undo_alloc_slot(knl_session_t *session, undo_row_t *row, undo_page_t 
     page_id = graph_undo_page_id(row);
     image = (uint8 *)row->data + sizeof(undo_graph_alloc_t);
     buf_enter_page(session, page_id, LATCH_MODE_X, ENTER_PAGE_NORMAL);
-    if (CURR_PAGE(session) == NULL || ((page_head_t *)CURR_PAGE(session))->type != PAGE_TYPE_GRAPH_VERTEX) {
+    if (CURR_PAGE(session) == NULL) {
+        buf_leave_page(session, OG_FALSE);
+        return;
+    }
+    if (((page_head_t *)CURR_PAGE(session))->type == PAGE_TYPE_GRAPH_EDGE) {
+        graph_edge_page_header_t *edge = graph_edge_header((uint8 *)CURR_PAGE(session), DEFAULT_PAGE_SIZE(session));
+        uint16 used = 0;
+        uint16 hint = 0;
+
+        if (edge == NULL) {
+            buf_leave_page(session, OG_FALSE);
+            return;
+        }
+        used = edge->used_slots > 0 ? (uint16)(edge->used_slots - 1u) : 0;
+        hint = edge->free_hint == UINT16_MAX ? undo->slot_id : (undo->slot_id < edge->free_hint ? undo->slot_id :
+            edge->free_hint);
+        (void)graph_edge_apply_undo((uint8 *)CURR_PAGE(session), DEFAULT_PAGE_SIZE(session), undo->slot_id, hint, used,
+            image, undo->before_size);
+        edge = graph_edge_header((uint8 *)CURR_PAGE(session), DEFAULT_PAGE_SIZE(session));
+        ret = memset_sp(&redo, sizeof(redo), 0, sizeof(redo));
+        knl_securec_check(ret);
+        redo.page_id = page_id;
+        redo.slot_id = undo->slot_id;
+        redo.slot_size = undo->before_size;
+        if (edge != NULL) {
+            redo.free_hint = edge->free_hint;
+            redo.used_slots = edge->used_slots;
+        }
+        {
+            uint32 bytes = (uint32)sizeof(redo) + undo->before_size;
+            char *buf = (char *)cm_push(session->stack, bytes);
+
+            if (buf == NULL) {
+                buf_leave_page(session, OG_TRUE);
+                return;
+            }
+            ret = memcpy_sp(buf, bytes, &redo, sizeof(redo));
+            knl_securec_check(ret);
+            if (undo->before_size > 0) {
+                ret = memcpy_sp(buf + sizeof(redo), undo->before_size, image, undo->before_size);
+                knl_securec_check(ret);
+            }
+            log_put(session, RD_GRAPH_UNDO_ALLOC, buf, bytes, LOG_ENTRY_FLAG_NONE);
+            cm_pop(session->stack);
+        }
+        buf_leave_page(session, OG_TRUE);
+        return;
+    }
+    if (((page_head_t *)CURR_PAGE(session))->type != PAGE_TYPE_GRAPH_VERTEX) {
         buf_leave_page(session, OG_FALSE);
         return;
     }
