@@ -27,8 +27,6 @@ cc_library (
         "buffer/knl_buffer_log.c",
         "buffer/knl_page.c",
         "graph/knl_graph_id.c",
-        "graph/knl_graph_query.c",
-        "graph/knl_graph_snb.c",
         "buffer/pcr_pool.c",
         "catalog/dc_dump.c",
         "catalog/dc_log.c",

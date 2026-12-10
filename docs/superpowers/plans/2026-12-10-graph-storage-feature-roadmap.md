@@ -54,14 +54,14 @@
 | 项 | 现状 |
 |---|---|
 | `pkg/src/kernel/graph/knl_graph_id.{h,c}` | VID/EID 编解码，符合规格 §6.1 和 §21 的签名。可保留。 |
-| `pkg/test/unit_test/ut/kernel/graph_id_test.c` | 自带 `main` 的 C 文件。`pkg/test/unit_test/ut/kernel/CMakeLists.txt` 的 `KNL_UT_SOURCE` 只有 `kernel_test_main.cpp` 和 `kernel_heap_test.cpp`，这个测试没有接入任何构建目标，只手工编译运行过。 |
-| `knl_graph_snb.c`（1666 行）、`knl_graph_query.c`（1556 行）、`knl_graph_snb.h`、`knl_graph_snb_priv.h` | 内存原型，写死 LDBC 的类型。没有页面、Buffer、Redo/Undo、MVCC、Catalog、Cypher。`snb_add_vertex` / `snb_add_edge` 调用了 ID 编码但丢弃结果，只加计数。两个文件共有 56 行直接使用 `malloc`、`realloc`、`fprintf`、`strcpy`、`strdup`、`atoll`（`rg -c`）。 |
-| 原型进了内核构建 | `pkg/src/kernel/CMakeLists.txt` 用 `aux_source_directory(.../graph ...)`，`BUILD.bazel` 第 30–31 行也列了这两个文件。下一次构建它们会被链进 `libogkernel`。 |
-| 原型的编译 | 用 `flags.make` 里的真实内核选项单独编译三个 `.c`，无告警通过（本次执行）。没有链接进 `ogracd`，也没有在服务端运行过。 |
+| `pkg/test/unit_test/ut/kernel/graph_id_test.c` | 自带 `main`。CMake 目标 `knl_graph_id_test` 只编译它和 `knl_graph_id.c`，不链接 `ogkernel`，产物在 `output/bin/knl_graph_id_test`。`CI/script/Dev_unit_test.sh` 会运行它。 |
+| `pkg/test/ldbc_snb/ref/` 下的 `knl_graph_snb.c`、`knl_graph_query.c` 及两个头文件 | 内存原型，写死 LDBC 的类型。没有页面、Buffer、Redo/Undo、MVCC、Catalog、Cypher。`snb_add_vertex` / `snb_add_edge` 调用了 ID 编码但丢弃结果，只加计数。M0 已把它移出 `pkg/src/kernel/graph/`。 |
+| 原型与内核构建 | `BUILD.bazel` 只保留 `graph/knl_graph_id.c`。CMake 的 `aux_source_directory(.../graph)` 因此只编译 ID 编解码。重编后的 `ogracd` 和 `libogkernel.a` 没有 `snb_` 符号。 |
+| 原型的编译 | `pkg/test/ldbc_snb/run.sh` 用真实 `securec.h` 编译 `ref/` 下的原型，独立进程退出码 0。没有链进 `ogracd`。 |
 | 原型的检查强度 | IC1 用独立的 1/2/3 跳展开对照 BFS 距离；IC2、IC9 查日期上界；IC3/4/5/7/8/10/11 排序后验证自己的排序；IC6、IC12 只算不断言；IC13 只查长度不小于 -1；IC14 只走一条最短路，没有枚举全部最短路；IS1–IS7 多为存在性和排序检查。没有任何一条对照过期望结果。 |
 | 结果参考答案 | LDBC 测试数据不带期望输出。早先 Python 版里 IC1、IC2、IC8、IC9 的 DuckDB 对照随该文件一起删除了。当前仓库里没有 oracle。 |
 | 规格 §7–§17 的落地 | 除 ID 编解码外都没有实现。`knl_page.h` 的页类型止于 `PAGE_TYPE_PUNCH_PAGE = 21`；`knl_log_type.h` 没有 200–239 区间；`pkg/src/ogsql/cypher/` 不存在；没有 `SYS_GRAPH*` 系统表。 |
-| 构建环境 | `platform/huawei_security/include/securec.h` 在本机存在（被 `.gitignore` 忽略），`output/bin/` 下有 10 月 28 日构建出的 `ogracd`、`ogsql`、`ogbox`。此前「缺 `securec.h`、无法构建服务端」的说法不成立，`pkg/test/ldbc_snb/run.sh` 里的桩头文件是多余的。本次没有重新做完整构建；`og_regress` 和 `knl_test` 两个可执行文件在本机不存在。 |
+| 构建环境 | `platform/huawei_security/include/securec.h` 在本机存在（被 `.gitignore` 忽略）。M0 增量重编了 `ogkernel`、`ogracd` 和 `knl_graph_id_test`。整套 SQL 回归 `do_all_test.sh` 还没有跑。 |
 | PR 描述 | [PR #3](https://github.com/xixicat/oGRAC/pull/3) 原描述写了「每个顶点和边都经过 ID 编码分配」「33263 checks」和「缺 `securec.h`」，三处都不准确，随本次提交改正。 |
 
 ## 2. 规格之外需要定的事
@@ -190,7 +190,7 @@ M7–M9 只依赖 M6，可以与 M10–M12 并行推进；M13 依赖 M3–M9 全
 ### M0 基线清理与验证底座
 
 **范围**
-- [ ] 按 D1 把原型移到 `pkg/test/ldbc_snb/ref/`，从 `pkg/src/kernel/BUILD.bazel` 删除两行；`pkg/src/kernel/graph/` 只留 `knl_graph_id.{h,c}`。
+- [x] 按 D1 把原型移到 `pkg/test/ldbc_snb/ref/`，从 `pkg/src/kernel/BUILD.bazel` 删除两行；`pkg/src/kernel/graph/` 只留 `knl_graph_id.{h,c}`。
 - [ ] 跑通完整构建：`cd build && sh Makefile.sh make_ograc_pkg_test`（README 记载的一体化目标），记录产物和失败点。`run.sh` 的桩 `securec.h` 删除，改用 `platform/huawei_security/include`。
 - [ ] 新增 gtest 目标 `knl_graph_test`，把 `graph_id_test.c` 改写成 `graph_id_test.cpp` 接入，并加入 `CI/script/Dev_unit_test.sh`。
 - [ ] 跑通现有回归：`bash pkg/test/og_regress/do_all_test.sh`，确认改动前的基线结果。

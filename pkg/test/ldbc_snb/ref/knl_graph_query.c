@@ -18,7 +18,7 @@
  *
  *
  * IDENTIFICATION
- * src/kernel/graph/knl_graph_query.c
+ * test/ldbc_snb/ref/knl_graph_query.c
  *
  * -------------------------------------------------------------------------
  */
