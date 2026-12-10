@@ -14,14 +14,14 @@ if [ -z "$data" ]; then
     fi
     data=$cache/cypher/test-data
 fi
-stub=/tmp/graph-id-include
-mkdir -p "$stub"
-printf '%s\n' '#ifndef SECUREC_H' '#define SECUREC_H' '#endif' > "$stub/securec.h"
 gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror \
-    -I"$stub" -I"$root/pkg/src/kernel/graph" -I"$root/pkg/src/common" \
+    -I"$root/platform/huawei_security/include" \
+    -I"$root/pkg/test/ldbc_snb/ref" \
+    -I"$root/pkg/src/kernel/graph" \
+    -I"$root/pkg/src/common" \
     -o /tmp/snb_interactive \
     "$root/pkg/test/ldbc_snb/snb_interactive.c" \
-    "$root/pkg/src/kernel/graph/knl_graph_query.c" \
-    "$root/pkg/src/kernel/graph/knl_graph_snb.c" \
+    "$root/pkg/test/ldbc_snb/ref/knl_graph_query.c" \
+    "$root/pkg/test/ldbc_snb/ref/knl_graph_snb.c" \
     "$root/pkg/src/kernel/graph/knl_graph_id.c"
 exec /tmp/snb_interactive "$data"
