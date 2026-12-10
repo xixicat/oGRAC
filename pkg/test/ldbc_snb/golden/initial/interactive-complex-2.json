@@ -1,0 +1,350 @@
+{
+  "query": "interactive-complex-2",
+  "snapshot": "initial",
+  "columns": [
+    "p_personid",
+    "p_firstname",
+    "p_lastname",
+    "m_messageid",
+    "coalesce",
+    "m_creationdate"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "10995116278009",
+        "maxDate": "1287187200000"
+      },
+      "rows": [
+        [
+          94,
+          "K.",
+          "Sen",
+          274877909135,
+          "ok",
+          1287006179702
+        ],
+        [
+          94,
+          "K.",
+          "Sen",
+          274877909130,
+          "About Genghis Khan, f Genghis Khan, as in the work of Ratchnevsky, who focuses on his knAbout Spider-Man, ghter. Spider-Man's creators",
+          1287005272978
+        ],
+        [
+          2199023255742,
+          "Abdul Wahid",
+          "Jahani",
+          274877909122,
+          "About Genghis Khan,  to present Genghis Khan in a far more positive light than traditional Western historiography",
+          1287004924476
+        ],
+        [
+          2199023255767,
+          "Ganesh",
+          "Bombo",
+          274877910943,
+          "yes",
+          1286896203488
+        ],
+        [
+          2199023255742,
+          "Abdul Wahid",
+          "Jahani",
+          274877909948,
+          "I see",
+          1286356589680
+        ],
+        [
+          2199023255767,
+          "Ganesh",
+          "Bombo",
+          274877913504,
+          "About Augustine of Hippo, Augustine, St. Austin, St. Augoustinos, BleAbout Niccolò M",
+          1286321307326
+        ],
+        [
+          136,
+          "Alexander",
+          "Basov",
+          274877917707,
+          "duh",
+          1286303327993
+        ],
+        [
+          94,
+          "K.",
+          "Sen",
+          274877909943,
+          "About Marin Čilić,  He was soonAbout Michelangelo, rism, the neAbout Dizzy Gillespie, proviser, buAbo",
+          1286291840865
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          274877914032,
+          "roflol",
+          1286096309549
+        ],
+        [
+          2199023255555,
+          "Aleksandr",
+          "Efimkin",
+          274877914230,
+          "good",
+          1286092392646
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          274877914214,
+          "good",
+          1286056477025
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          274877914220,
+          "About John Howard,  and 1430 – dAbout William Morris, s an English About Lo",
+          1286035379782
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          274877914187,
+          "LOL",
+          1286000745760
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          274877914218,
+          "no way!",
+          1286000366311
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          274877914258,
+          "About Philippines, ed as the dominant power. Aside from the peAbout Margraviate of Brandenburg, loped out of the Northern March founded in About Democratic Kampuchea, et",
+          1285997465211
+        ],
+        [
+          2199023255555,
+          "Aleksandr",
+          "Efimkin",
+          274877914210,
+          "good",
+          1285986844314
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          274877914269,
+          "I see",
+          1285974332254
+        ],
+        [
+          2199023255555,
+          "Aleksandr",
+          "Efimkin",
+          274877914215,
+          "About Dante Alighieri, lian poet, prose wrAbout Tunku Abdul Rahman, n in 1963 to form MAbou",
+          1285958874771
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          274877914297,
+          "I see",
+          1285958276216
+        ],
+        [
+          2199023255555,
+          "Aleksandr",
+          "Efimkin",
+          274877914305,
+          "thx",
+          1285949421871
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "4398046511133",
+        "maxDate": "1289260800000"
+      },
+      "rows": [
+        [
+          2199023255693,
+          "Yang",
+          "Li",
+          343597392228,
+          "fine",
+          1289163934075
+        ],
+        [
+          2199023255754,
+          "Seung-Won",
+          "Choi",
+          343597392223,
+          "no way!",
+          1289162032678
+        ],
+        [
+          2199023255693,
+          "Yang",
+          "Li",
+          343597392224,
+          "no way!",
+          1289158108217
+        ],
+        [
+          4398046511327,
+          "Shweta",
+          "Singh",
+          343597392321,
+          "fine",
+          1289149860803
+        ],
+        [
+          6597069766775,
+          "Jie",
+          "Yang",
+          343597392336,
+          "I see",
+          1289111036572
+        ],
+        [
+          2199023255629,
+          "Karl",
+          "Fischer",
+          343597392318,
+          "thx",
+          1289108312153
+        ],
+        [
+          6597069766775,
+          "Jie",
+          "Yang",
+          343597392333,
+          "LOL",
+          1289106969653
+        ],
+        [
+          2199023255629,
+          "Karl",
+          "Fischer",
+          343597392328,
+          "About Luis Horna, e-handed backhand and his favourite surface About Robert Altman, hat are highly naturalistic, but with a stylAbout The Cactus Album, but album by hip-hop t",
+          1289106321994
+        ],
+        [
+          2199023255629,
+          "Karl",
+          "Fischer",
+          343597392343,
+          "About Alexandre Dumas, July 1824 – 27About Luis Horna,  he has a stroAbout Superman",
+          1289097107789
+        ],
+        [
+          6597069766775,
+          "Jie",
+          "Yang",
+          343597392326,
+          "no way!",
+          1289092584789
+        ],
+        [
+          4398046511327,
+          "Shweta",
+          "Singh",
+          343597393008,
+          "About Hong Kong, ng Kong has one of the highest per capita income in the world. T",
+          1289091519319
+        ],
+        [
+          6597069766775,
+          "Jie",
+          "Yang",
+          343597386295,
+          "About Leonardo DiCaprio, Caprio owns a production company named AppiAbout Kingdom of ",
+          1289090127455
+        ],
+        [
+          6597069766708,
+          "Akira",
+          "Yamamoto",
+          343597392312,
+          "About Oprah Winfrey, ng a blend of lifestylAbout Tarzan, ed by author Edgar RicAbout",
+          1289088708957
+        ],
+        [
+          2199023255712,
+          "Aurora",
+          "Cruz",
+          343597393759,
+          "thx",
+          1289086769570
+        ],
+        [
+          6597069766708,
+          "Akira",
+          "Yamamoto",
+          343597392341,
+          "About Luis Horna, rofessional in 1998.About Superman, n American cultural Abou",
+          1289083237544
+        ],
+        [
+          6597069766775,
+          "Jie",
+          "Yang",
+          343597386296,
+          "About Bugs Bunny, created by many animators and staff, incAbout Leonardo DiCapr",
+          1289082254542
+        ],
+        [
+          2199023255712,
+          "Aurora",
+          "Cruz",
+          343597392334,
+          "LOL",
+          1289057495769
+        ],
+        [
+          2199023255629,
+          "Karl",
+          "Fischer",
+          343597392337,
+          "About Martina Navratilova, ylum and was grantAbout Amitabh Bachchan, t Filmfare, with ",
+          1289056155488
+        ],
+        [
+          2199023255712,
+          "Aurora",
+          "Cruz",
+          343597392340,
+          "ok",
+          1289055376492
+        ],
+        [
+          2199023255754,
+          "Seung-Won",
+          "Choi",
+          343597387004,
+          "photo343597387004.jpg",
+          1288860403356
+        ]
+      ]
+    }
+  ]
+}

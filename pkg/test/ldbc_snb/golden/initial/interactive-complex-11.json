@@ -1,0 +1,66 @@
+{
+  "query": "interactive-complex-11",
+  "snapshot": "initial",
+  "columns": [
+    "p_personid",
+    "p_firstname",
+    "p_lastname",
+    "o_name",
+    "pc_workfrom"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "4398046511333",
+        "countryName": "Sweden",
+        "workFromYear": "2006"
+      },
+      "rows": [
+        [
+          8796093022238,
+          "Joakim",
+          "Larsson",
+          "Scandjet",
+          2002
+        ],
+        [
+          8796093022238,
+          "Joakim",
+          "Larsson",
+          "Nordic_Airways",
+          2004
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "10995116277918",
+        "countryName": "Hungary",
+        "workFromYear": "2011"
+      },
+      "rows": [
+        [
+          8796093022404,
+          "Zsolt",
+          "Kiss",
+          "Budapest_Aircraft_Service",
+          2002
+        ],
+        [
+          8796093022404,
+          "Zsolt",
+          "Kiss",
+          "Travel_Service_(Hungary)",
+          2003
+        ],
+        [
+          8796093022404,
+          "Zsolt",
+          "Kiss",
+          "Malév_Hungarian_Airlines",
+          2003
+        ]
+      ]
+    }
+  ]
+}

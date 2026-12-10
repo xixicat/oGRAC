@@ -1,0 +1,162 @@
+{
+  "query": "interactive-complex-1",
+  "snapshot": "updated",
+  "columns": [
+    "id",
+    "p_lastname",
+    "dist",
+    "p_birthday",
+    "p_creationdate",
+    "p_gender",
+    "p_browserused",
+    "p_locationip",
+    "emails",
+    "languages",
+    "pl_name",
+    "university",
+    "company"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "4398046511333",
+        "firstName": "Jose"
+      },
+      "rows": [
+        [
+          8796093022220,
+          "Alonso",
+          2,
+          "1987-09-18",
+          1284620040602,
+          "female",
+          "Internet Explorer",
+          "196.1.135.241",
+          [
+            "Jose8796093022220@gmail.com",
+            "Jose8796093022220@gmx.com"
+          ],
+          [
+            "en",
+            "es"
+          ],
+          "Jagüey_Grande",
+          [
+            [
+              "University_of_Cienfuegos",
+              2008,
+              "Cienfuegos"
+            ]
+          ],
+          [
+            [
+              "Aerogaviota",
+              2010,
+              "Cuba"
+            ],
+            [
+              "Cubana_de_Aviación",
+              2009,
+              "Cuba"
+            ]
+          ]
+        ],
+        [
+          4398046511183,
+          "Pereira",
+          2,
+          "1980-08-18",
+          1273601015111,
+          "male",
+          "Firefox",
+          "193.136.95.244",
+          [
+            "Jose4398046511183@gmail.com",
+            "Jose4398046511183@gmx.com"
+          ],
+          [
+            "en",
+            "pt"
+          ],
+          "Coimbra",
+          [
+            [
+              "Sabena_Flight_Academy",
+              2000,
+              "Évora"
+            ]
+          ],
+          [
+            [
+              "Aerocondor",
+              2000,
+              "Portugal"
+            ],
+            [
+              "EuroAtlantic_Airways",
+              2001,
+              "Portugal"
+            ]
+          ]
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "10995116277918",
+        "firstName": "Ayesha"
+      },
+      "rows": [
+        [
+          10995116277795,
+          "Ahmed",
+          2,
+          "1988-12-13",
+          1289648497510,
+          "male",
+          "Chrome",
+          "202.4.167.190",
+          [
+            "Ayesha10995116277795@gmail.com",
+            "Ayesha10995116277795@gmx.com",
+            "Ayesha10995116277795@zoho.com"
+          ],
+          [
+            "en",
+            "ur"
+          ],
+          "Rawalpindi",
+          [
+            [
+              "German-Jordanian_University",
+              2009,
+              "Amman"
+            ]
+          ],
+          [
+            [
+              "Air_Indus",
+              2010,
+              "Pakistan"
+            ],
+            [
+              "Nile_Air",
+              2011,
+              "Egypt"
+            ],
+            [
+              "Princely_Jets",
+              2010,
+              "Pakistan"
+            ],
+            [
+              "Vision_Air_International",
+              2011,
+              "Pakistan"
+            ]
+          ]
+        ]
+      ]
+    }
+  ]
+}

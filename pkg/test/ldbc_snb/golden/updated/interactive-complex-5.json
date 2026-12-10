@@ -1,0 +1,186 @@
+{
+  "query": "interactive-complex-5",
+  "snapshot": "updated",
+  "columns": [
+    "f_title",
+    "postcount"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "6597069766734",
+        "minDate": "1288569600000"
+      },
+      "rows": [
+        [
+          "Group for Zine_El_Abidine_Ben_Ali in Nugegoda",
+          5
+        ],
+        [
+          "Group for Joseph_Smith in Putian",
+          5
+        ],
+        [
+          "Group for Laurence_Olivier in Omsk",
+          4
+        ],
+        [
+          "Group for Pope_Benedict_XVI in Nugegoda",
+          4
+        ],
+        [
+          "Group for Alexander_von_Humboldt in Putian",
+          2
+        ],
+        [
+          "Group for Abdullah_Ahmad_Badawi in Monterrey",
+          2
+        ],
+        [
+          "Group for Patrick_Vieira in Larkana_District",
+          2
+        ],
+        [
+          "Group for Highway_61_Revisited in Điện_Biên_Phủ",
+          1
+        ],
+        [
+          "Group for De_La_Soul_Is_Dead in Tagbilaran",
+          1
+        ],
+        [
+          "Group for The_Movie_Album in Anantapur_district",
+          1
+        ],
+        [
+          "Wall of Amit Rao",
+          0
+        ],
+        [
+          "Wall of Alec Lin",
+          0
+        ],
+        [
+          "Wall of David Wilson",
+          0
+        ],
+        [
+          "Album 7 of David Wilson",
+          0
+        ],
+        [
+          "Wall of Philibert Roindefo",
+          0
+        ],
+        [
+          "Wall of Burak Koksal",
+          0
+        ],
+        [
+          "Wall of K. Sen",
+          0
+        ],
+        [
+          "Album 11 of K. Sen",
+          0
+        ],
+        [
+          "Wall of Rahul Sharma",
+          0
+        ],
+        [
+          "Wall of Maria Alkaios",
+          0
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "6597069766763",
+        "minDate": "1288569600000"
+      },
+      "rows": [
+        [
+          "Group for Joseph_Smith in Putian",
+          6
+        ],
+        [
+          "Group for Zine_El_Abidine_Ben_Ali in Nugegoda",
+          5
+        ],
+        [
+          "Group for Laurence_Olivier in Omsk",
+          4
+        ],
+        [
+          "Group for Pope_Benedict_XVI in Nugegoda",
+          4
+        ],
+        [
+          "Group for Alexander_von_Humboldt in Putian",
+          2
+        ],
+        [
+          "Group for Abdullah_Ahmad_Badawi in Monterrey",
+          2
+        ],
+        [
+          "Group for Patrick_Vieira in Larkana_District",
+          2
+        ],
+        [
+          "Group for Highway_61_Revisited in Điện_Biên_Phủ",
+          1
+        ],
+        [
+          "Group for De_La_Soul_Is_Dead in Tagbilaran",
+          1
+        ],
+        [
+          "Group for The_Movie_Album in Anantapur_district",
+          1
+        ],
+        [
+          "Wall of Amit Rao",
+          0
+        ],
+        [
+          "Wall of Alec Lin",
+          0
+        ],
+        [
+          "Wall of David Wilson",
+          0
+        ],
+        [
+          "Album 7 of David Wilson",
+          0
+        ],
+        [
+          "Wall of Philibert Roindefo",
+          0
+        ],
+        [
+          "Wall of Burak Koksal",
+          0
+        ],
+        [
+          "Wall of K. Sen",
+          0
+        ],
+        [
+          "Album 11 of K. Sen",
+          0
+        ],
+        [
+          "Wall of Rahul Sharma",
+          0
+        ],
+        [
+          "Wall of Maria Alkaios",
+          0
+        ]
+      ]
+    }
+  ]
+}
