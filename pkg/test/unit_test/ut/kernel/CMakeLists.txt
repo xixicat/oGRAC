@@ -37,3 +37,16 @@ target_include_directories(knl_graph_id_test PRIVATE
 set_target_properties(knl_graph_id_test PROPERTIES
     LINKER_LANGUAGE "C"
     RUNTIME_OUTPUT_DIRECTORY ${OGRACDB_BIN})
+
+add_executable(knl_graph_layout_test
+    ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/kernel/graph_layout_test.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_def.c)
+target_include_directories(knl_graph_layout_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
+    ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check
+    ${CMAKE_SOURCE_DIR}/pkg/src/common
+    ${CMAKE_SOURCE_DIR}/platform/huawei_security/include)
+set_target_properties(knl_graph_layout_test PROPERTIES
+    LINKER_LANGUAGE "C"
+    RUNTIME_OUTPUT_DIRECTORY ${OGRACDB_BIN})

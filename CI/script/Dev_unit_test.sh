@@ -105,6 +105,15 @@ echo
 echo "run knl_graph_id_test success!"
 
 echo
+echo -n "run knl_graph_layout_test ..."
+${OGDB_CODE_PATH}/output/bin/knl_graph_layout_test >> ${GTEST_RUN_LOG} 2>&1
+if [ "$?" != "0" ]; then
+    error "run knl_graph_layout_test error!"
+fi
+echo
+echo "run knl_graph_layout_test success!"
+
+echo
 echo -n "run server_test ..."
 ${OGDB_CODE_PATH}/output/bin/server_test --gtest_output=xml:${GTEST_RESULT_PATH}/ >> ${GTEST_RUN_LOG} 2>&1
 if [ "$?" != "0" ]; then

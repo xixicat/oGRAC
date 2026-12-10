@@ -910,6 +910,15 @@ static void miner_desc_page_by_type(char *buf, uint8 type, uint32 page_size)
         case PAGE_TYPE_PUNCH_PAGE:
             printf("This a punch page without information.\n");
             break;
+        case PAGE_TYPE_GRAPH_SEG_HEAD:
+        case PAGE_TYPE_GRAPH_EXTENT_MAP:
+        case PAGE_TYPE_GRAPH_VERTEX:
+        case PAGE_TYPE_GRAPH_EDGE:
+        case PAGE_TYPE_GRAPH_ADJ_DIR:
+        case PAGE_TYPE_GRAPH_ADJ_DATA:
+        case PAGE_TYPE_GRAPH_FREE_DIR:
+            printf("graph page type %u\n", type);
+            break;
         default:
             printf("unsupported page type\n");
             break;

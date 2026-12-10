@@ -77,8 +77,15 @@ typedef enum st_page_type {
     PAGE_TYPE_DF_MAP_HEAD = 19,
     PAGE_TYPE_DF_MAP_DATA = 20,
     PAGE_TYPE_PUNCH_PAGE = 21,
+    PAGE_TYPE_GRAPH_SEG_HEAD = 22,
+    PAGE_TYPE_GRAPH_EXTENT_MAP = 23,
+    PAGE_TYPE_GRAPH_VERTEX = 24,
+    PAGE_TYPE_GRAPH_EDGE = 25,
+    PAGE_TYPE_GRAPH_ADJ_DIR = 26,
+    PAGE_TYPE_GRAPH_ADJ_DATA = 27,
+    PAGE_TYPE_GRAPH_FREE_DIR = 28,
     /* add new page type here */
-    PAGE_TYPE_COUNT = 22,
+    PAGE_TYPE_COUNT = 29,
     PAGE_TYPE_END = 255,
 } page_type_t;
 
@@ -222,6 +229,20 @@ static inline const char *page_type(uint8 type)
             return "datafile_map_data";
         case PAGE_TYPE_PUNCH_PAGE:
             return "punched_page";
+        case PAGE_TYPE_GRAPH_SEG_HEAD:
+            return "graph_segment";
+        case PAGE_TYPE_GRAPH_EXTENT_MAP:
+            return "graph_extent_map";
+        case PAGE_TYPE_GRAPH_VERTEX:
+            return "graph_vertex";
+        case PAGE_TYPE_GRAPH_EDGE:
+            return "graph_edge";
+        case PAGE_TYPE_GRAPH_ADJ_DIR:
+            return "graph_adj_dir";
+        case PAGE_TYPE_GRAPH_ADJ_DATA:
+            return "graph_adj_data";
+        case PAGE_TYPE_GRAPH_FREE_DIR:
+            return "graph_free_dir";
         default:
             return "invalid";
     }
