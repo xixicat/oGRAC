@@ -33,6 +33,7 @@
 #include "cm_dbs_ulog.h"
 #include "dirent.h"
 #include "knl_space_log.h"
+#include "knl_graph_redo.h"
 #include "knl_map.h"
 #include "rcr_btree.h"
 #include "knl_create_space.h"
@@ -3273,6 +3274,9 @@ bool8 dtc_get_page_id_by_redo(log_entry_t *log, page_id_t *page_id_value)
         }
         case RD_PUNCH_FORMAT_PAGE:
             DTC_GET_PAGE_ID_REDO(log->data, rd_punch_page_t, page_id, *page_id_value);
+            break;
+        case RD_GRAPH_FORMAT_PAGE:
+            DTC_GET_PAGE_ID_REDO(log->data, rd_graph_format_page_t, page_id, *page_id_value);
             break;
         case RD_LEAVE_PAGE:
         case RD_LEAVE_TXN_PAGE: {
