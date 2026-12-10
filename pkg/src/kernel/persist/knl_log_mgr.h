@@ -43,6 +43,7 @@
 #include "knl_abr.h"
 #include "dtc_database.h"
 #include "dtc_recovery.h"
+#include "knl_graph_redo.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -365,6 +366,21 @@ static log_manager_t g_lmgrs[] = {
 
     { RD_LOGIC_OPERATION, "replay_logic", rcy_replay_logic, print_replay_logic, rbp_aly_rbp_logic,
       format_page_must_rcy_log, nolog_page_need_rcy_log, backup_logic_entry },
+
+    { RD_GRAPH_FORMAT_PAGE, "graph_format_page", rd_graph_format_page, print_graph_format_page, rbp_aly_safe_entry,
+      format_page_must_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_EXTENT_PUBLISH, "graph_extent_publish", rd_graph_extent_publish, print_graph_extent_publish,
+      rbp_aly_safe_entry, punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_ALLOC_SLOT, "graph_alloc_slot", rd_graph_alloc_slot, print_graph_alloc_slot, rbp_aly_safe_entry,
+      punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_UNDO_ALLOC, "graph_undo_alloc", rd_graph_undo_alloc, print_graph_undo_alloc, rbp_aly_safe_entry,
+      punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_UPDATE_BYTES, "graph_update_bytes", rd_graph_update_bytes, print_graph_update_bytes,
+      rbp_aly_safe_entry, punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_FREE_POP, "graph_free_pop", rd_graph_free_dir, print_graph_free_dir, rbp_aly_safe_entry,
+      punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
+    { RD_GRAPH_FREE_PUSH, "graph_free_push", rd_graph_free_dir, print_graph_free_dir, rbp_aly_safe_entry,
+      punch_page_skip_rcy_log, nolog_page_need_rcy_log, backup_safe_entry },
 };
 
 static logic_log_manager_t g_logic_lmgrs[] = {

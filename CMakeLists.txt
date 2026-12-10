@@ -80,6 +80,7 @@ include_directories(
         "${PROJECT_SOURCE_DIR}/pkg/src/kernel/table"
         "${PROJECT_SOURCE_DIR}/pkg/src/kernel/tablespace"
         "${PROJECT_SOURCE_DIR}/pkg/src/kernel/xact"
+        "${PROJECT_SOURCE_DIR}/pkg/src/kernel/graph"
 
         "${PROJECT_SOURCE_DIR}/pkg/src/utils"
         "${PROJECT_SOURCE_DIR}/pkg/src/utils/gspe"

@@ -1,0 +1,150 @@
+{
+  "query": "interactive-complex-10",
+  "snapshot": "initial",
+  "columns": [
+    "p_personid",
+    "p_firstname",
+    "p_lastname",
+    "score",
+    "p_gender",
+    "pl_name"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "4398046511333",
+        "month": "5"
+      },
+      "rows": [
+        [
+          4398046511151,
+          "Tissa",
+          "Perera",
+          0,
+          "male",
+          "Nugegoda"
+        ],
+        [
+          4398046511256,
+          "Li",
+          "Zhang",
+          0,
+          "female",
+          "Chengdu"
+        ],
+        [
+          6597069766746,
+          "Cam",
+          "Loan",
+          0,
+          "female",
+          "Trà_Vinh"
+        ],
+        [
+          8796093022318,
+          "John",
+          "Johnson",
+          0,
+          "male",
+          "Richmond"
+        ],
+        [
+          10995116278009,
+          "Paul",
+          "Bologan",
+          0,
+          "male",
+          "Tiraspol"
+        ],
+        [
+          246,
+          "Brian",
+          "Wilson",
+          -3,
+          "female",
+          "Toronto"
+        ],
+        [
+          2199023255629,
+          "Karl",
+          "Fischer",
+          -4,
+          "female",
+          "Ludwigsburg"
+        ],
+        [
+          2199023255693,
+          "Yang",
+          "Li",
+          -4,
+          "male",
+          "Kowloon"
+        ],
+        [
+          2199023255580,
+          "Hans",
+          "Johansson",
+          -58,
+          "female",
+          "Rovaniemi"
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "10995116277918",
+        "month": "3"
+      },
+      "rows": [
+        [
+          10995116277891,
+          "Kenji",
+          "Matsudaira",
+          -1,
+          "male",
+          "Toyohashi"
+        ],
+        [
+          2199023255779,
+          "Jun",
+          "Chen",
+          -3,
+          "female",
+          "Chizhou"
+        ],
+        [
+          4398046511146,
+          "Ali",
+          "Achiou",
+          -4,
+          "female",
+          "Chief"
+        ],
+        [
+          8796093022379,
+          "John",
+          "Reddy",
+          -17,
+          "male",
+          "Hyderabad"
+        ],
+        [
+          8796093022222,
+          "Hossein",
+          "Forouhar",
+          -38,
+          "male",
+          "Tehran"
+        ],
+        [
+          4398046511268,
+          "Otto",
+          "Muller",
+          -50,
+          "male",
+          "Reutlingen"
+        ]
+      ]
+    }
+  ]
+}

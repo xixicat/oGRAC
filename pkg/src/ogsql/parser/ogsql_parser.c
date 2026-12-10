@@ -92,6 +92,7 @@ static const sql_bison_diag_keyword_t g_sql_bison_diag_keywords[] = {
     { "transaction", KEY_WORD_TRANSACTION },
     { "truncate", KEY_WORD_TRUNCATE },
     { "update", KEY_WORD_UPDATE },
+    { "use", KEY_WORD_USE },
     { "validate", KEY_WORD_VALIDATE },
     { "with", KEY_WORD_WITH },
 };
@@ -306,6 +307,8 @@ static bool32 sql_diag_is_ddl_bison(key_wid_t word_id)
         case KEY_WORD_GRANT:
         case KEY_WORD_REVOKE:
         case KEY_WORD_ANALYZE:
+        case KEY_WORD_USE:
+        case KEY_WORD_GRAPH:
             return OG_TRUE;
         default:
             return OG_FALSE;
@@ -350,6 +353,9 @@ static lang_type_t sql_diag_lang_type_bison(sql_text_t *sql, word_t *leader_word
     sql_bison_read_word(sql, &pos, leader_word);
     if (leader_word->type == WORD_TYPE_EOF) {
         return LANG_INVALID;
+    }
+    if (leader_word->text.str != NULL && cm_text_str_equal_ins(&leader_word->text.value, "MATCH")) {
+        return LANG_DDL;
     }
 
     lang_type = sql_diag_direct_lang_type_bison(leader_word->id);
@@ -683,6 +689,11 @@ lang_type_t sql_diag_lang_type(sql_stmt_t *stmt, sql_text_t *sql, word_t *leader
 
     OG_RETVALUE_IFTRUE((lex_fetch(stmt->session->lex, leader_word) != OG_SUCCESS), LANG_INVALID);
 
+    /* MATCH is not a keyword. The incoming word is uninitialized until lex_fetch. */
+    if (leader_word->text.str != NULL && cm_text_str_equal_ins(&leader_word->text.value, "MATCH")) {
+        return LANG_DDL;
+    }
+
     /* sql text enclosed by brackets must be select statement */
     if (leader_word->type == WORD_TYPE_BRACKET) {
         leader_word->id = KEY_WORD_SELECT;
@@ -723,6 +734,8 @@ lang_type_t sql_diag_lang_type(sql_stmt_t *stmt, sql_text_t *sql, word_t *leader
         case KEY_WORD_GRANT:
         case KEY_WORD_REVOKE:
         case KEY_WORD_ANALYZE:
+        case KEY_WORD_USE:
+        case KEY_WORD_GRAPH:
             return LANG_DDL;
         case KEY_WORD_ALTER:
             return sql_diag_alter_type(stmt);

@@ -1414,6 +1414,13 @@ static bool32 nolog_page_allow_redo_type(log_type_t type)
         case RD_LOB_PAGE_EXT_INIT:
         case RD_LOGIC_OPERATION:
         case RD_PUNCH_FORMAT_PAGE:
+        case RD_GRAPH_FORMAT_PAGE:
+        case RD_GRAPH_EXTENT_PUBLISH:
+        case RD_GRAPH_ALLOC_SLOT:
+        case RD_GRAPH_UNDO_ALLOC:
+        case RD_GRAPH_UPDATE_BYTES:
+        case RD_GRAPH_FREE_POP:
+        case RD_GRAPH_FREE_PUSH:
         case RD_UNDO_CREATE_SEGMENT:
         case RD_UNDO_FORMAT_TXN:
         case RD_UNDO_FORMAT_PAGE:

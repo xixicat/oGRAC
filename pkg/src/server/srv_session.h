@@ -314,6 +314,8 @@ typedef struct st_session {
     spinlock_t map_lock;
     cm_oamap_t cursor_map;
     char dbcompatibility;
+    char curr_graph[129];
+    uint32 curr_graph_id;
 } session_t;
 
 typedef status_t (*proc_msg_t)(session_t *sess);

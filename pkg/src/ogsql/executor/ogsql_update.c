@@ -30,6 +30,7 @@
 #include "ogsql_scan.h"
 #include "ogsql_insert.h"
 #include "ogsql_jsonb.h"
+#include "knl_graph_dc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -1814,6 +1815,15 @@ static status_t sql_execute_update_core(sql_stmt_t *stmt)
     update_ctx = (sql_update_t *)stmt->context->entry;
     update_plan = &update_ctx->plan->update_p;
     plan = update_plan->next->query.next;
+    if (update_plan->objects != NULL) {
+        uint32 graph_i;
+        for (graph_i = 0; graph_i < update_plan->objects->count; graph_i++) {
+            upd_object_t *graph_object = (upd_object_t *)cm_galist_get(update_plan->objects, graph_i);
+            if (graph_object->table != NULL && graph_object->table->entry != NULL) {
+                OG_RETURN_IFERR(graph_reject_property_table_dml(KNL_SESSION(stmt), &graph_object->table->entry->dc));
+            }
+        }
+    }
     knl_init_index_conflicts(KNL_SESSION(stmt), &conflicts);
     OG_RETURN_IFERR(sql_execute_update_stmt_trigs(stmt, update_plan, TRIG_BEFORE_STATEMENT));
 

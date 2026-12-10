@@ -1,0 +1,94 @@
+{
+  "query": "interactive-complex-12",
+  "snapshot": "initial",
+  "columns": [
+    "p_personid",
+    "p_firstname",
+    "p_lastname",
+    "array_agg",
+    "replycount"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "10995116278009",
+        "tagClassName": "Monarch"
+      },
+      "rows": [
+        [
+          94,
+          "K.",
+          "Sen",
+          [
+            "Augustus",
+            "Genghis_Khan",
+            "Mahmud_of_Ghazni"
+          ],
+          5
+        ],
+        [
+          4398046511316,
+          "John",
+          "Kobzon",
+          [
+            "Augustus"
+          ],
+          1
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "4398046511133",
+        "tagClassName": "ChristianBishop"
+      },
+      "rows": [
+        [
+          4398046511261,
+          "Jun",
+          "Chen",
+          [
+            "Pope_Benedict_XVI"
+          ],
+          4
+        ],
+        [
+          2199023255629,
+          "Karl",
+          "Fischer",
+          [
+            "Pope_Leo_XIII"
+          ],
+          1
+        ],
+        [
+          2199023255693,
+          "Yang",
+          "Li",
+          [
+            "Pope_Pius_X"
+          ],
+          1
+        ],
+        [
+          6597069766775,
+          "Jie",
+          "Yang",
+          [
+            "Pope_Leo_XIII"
+          ],
+          1
+        ],
+        [
+          6597069766794,
+          "Juan",
+          "Aquino",
+          [
+            "Pope_Leo_XIII"
+          ],
+          1
+        ]
+      ]
+    }
+  ]
+}

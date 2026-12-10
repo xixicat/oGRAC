@@ -1,0 +1,100 @@
+/* -------------------------------------------------------------------------
+ *  This file is part of the oGRAC project.
+ * Copyright (c) 2024 Huawei Technologies Co.,Ltd.
+ *
+ * oGRAC is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *
+ *          http://license.coscl.org.cn/MulanPSL2
+ *
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ * -------------------------------------------------------------------------
+ *
+ * knl_graph_ddl.h
+ *
+ *
+ * IDENTIFICATION
+ * src/kernel/graph/knl_graph_ddl.h
+ *
+ * -------------------------------------------------------------------------
+ */
+#ifndef __KNL_GRAPH_DDL_H__
+#define __KNL_GRAPH_DDL_H__
+
+#include "cm_defs.h"
+#include "knl_graph_catalog.h"
+#include "knl_graph_dc.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GRAPH_SCHEMA_LEN 68
+#define GRAPH_NAME_LEN 129
+#define GRAPH_MAX_PROPS 32
+#define GRAPH_MAX_PART_KEYS 8
+
+typedef struct st_graph_prop_def {
+    char name[GRAPH_NAME_LEN];
+    char value[GRAPH_NAME_LEN];
+    uint16 datatype;
+    uint16 size;
+    uint8 nullable;
+} graph_prop_def_t;
+
+typedef struct st_graph_ddl_def {
+    char schema[GRAPH_SCHEMA_LEN];
+    char graph_name[GRAPH_NAME_LEN];
+    char object_name[GRAPH_NAME_LEN];
+    char src_name[GRAPH_NAME_LEN];
+    char dst_name[GRAPH_NAME_LEN];
+    char namespace_name[GRAPH_NAME_LEN];
+    uint32 virtual_partitions;
+    uint32 placement_partitions;
+    uint16 inline_size;
+    uint8 consistency;
+    uint8 eid_layout;
+    uint32 clause_flags;
+    bool32 common_label;
+    bool32 has_from_to;
+    uint32 prop_count;
+    graph_prop_def_t props[GRAPH_MAX_PROPS];
+    uint32 part_key_count;
+    char part_keys[GRAPH_MAX_PART_KEYS][GRAPH_NAME_LEN];
+    uint32 map_extent_no;
+    uint32 map_partition;
+    uint8 map_kind;
+    char external_id[GRAPH_NAME_LEN];
+    char return_prop[GRAPH_NAME_LEN];
+    char bind_name[64];
+    char bind_value[GRAPH_NAME_LEN];
+    uint32 vertex_op;
+    uint32 vertex_count;
+    uint64 as_of_scn;
+    uint8 as_of_set;
+    char src_key[GRAPH_NAME_LEN];
+    char dst_key[GRAPH_NAME_LEN];
+    uint8 edge_dir;
+} graph_ddl_def_t;
+
+status_t knl_create_graph(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_create_vertex_type(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_create_label(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_create_edge_type(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_drop_graph(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_drop_vertex_type(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_drop_label(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_drop_edge_type(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_use_graph(knl_handle_t session, graph_ddl_def_t *def, uint32 *graph_id);
+status_t knl_graph_write_extent(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_graph_read_page(knl_handle_t session, graph_ddl_def_t *def);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

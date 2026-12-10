@@ -73,6 +73,7 @@ GLOBAL_COPTS = [
     # "-Ipkg/src/kernel/table",    # maybe redundant include path
     # "-Ipkg/src/kernel/tablespace",    # maybe redundant include path
     # "-Ipkg/src/kernel/xact",    # maybe redundant include path
+    # "-Ipkg/src/kernel/graph",    # maybe redundant include path
     # "-Ipkg/src/utils",    # maybe redundant include path
     # "-Ipkg/src/utils/gspe",    # maybe redundant include path
     # "-Ipkg/src/utils/ogsql",    # maybe redundant include path

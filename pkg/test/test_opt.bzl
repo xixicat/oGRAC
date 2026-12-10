@@ -16,6 +16,7 @@ TEST_COPTS = [
     "-Ipkg/src/kernel/table",
     "-Ipkg/src/kernel/index",
     "-Ipkg/src/kernel/xact",
+    "-Ipkg/src/kernel/graph",
     "-Ipkg/src/kernel/flashback",
     "-Ipkg/src/kernel/catalog",
     "-Ipkg/src/kernel/lob",

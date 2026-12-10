@@ -38,6 +38,7 @@
 #include "dtc_tran.h"
 #include "dtc_dc.h"
 #include "dtc_drc.h"
+#include "knl_graph_redo.h"
 #include "dtc_context.h"
 #include "oGRAC_fdsa.h"
 
@@ -1195,6 +1196,12 @@ static void tx_undo_one_row(knl_session_t *session, undo_row_t *row, undo_page_t
             break;
         case UNDO_LOB_TEMP_DELETE:
             lob_temp_undo_delete(session, row, page, slot);
+            break;
+        case UNDO_GRAPH_ALLOC_SLOT:
+            graph_undo_alloc_slot(session, row, page, slot);
+            break;
+        case UNDO_GRAPH_UPDATE_BYTES:
+            graph_undo_update_bytes(session, row, page, slot);
             break;
         default:
             knl_panic_log(0, "row type is unknown, panic info: page %u-%u type %u row type %u",
