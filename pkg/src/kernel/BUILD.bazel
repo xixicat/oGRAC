@@ -39,6 +39,7 @@ cc_library (
         "graph/knl_graph_slot.c",
         "graph/knl_graph_freedir.c",
         "graph/knl_graph_packed.c",
+        "graph/knl_graph_excl.c",
         "graph/knl_graph_adj.c",
         "graph/knl_graph_edgeimg.c",
         "graph/knl_graph_edge.c",

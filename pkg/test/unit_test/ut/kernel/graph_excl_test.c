@@ -1,0 +1,113 @@
+#include "knl_graph_excl.h"
+#include "knl_graph_layout.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int fail(const char *msg)
+{
+    fprintf(stderr, "graph excl fail: %s\n", msg);
+    return 1;
+}
+
+static void fill_identity(graph_page_identity_t *identity, uint32 logical, uint8 kind)
+{
+    memset(identity, 0, sizeof(*identity));
+    identity->identity_version = 1;
+    identity->identity_bytes = (uint8)sizeof(*identity);
+    identity->segment_kind = kind;
+    identity->graph_id = 1;
+    identity->segment_id = 1;
+    identity->logical_page_no = logical;
+    identity->mapping_epoch = 1;
+    identity->virtual_partition_id = 0;
+    identity->page_generation = 1;
+}
+
+int main(void)
+{
+    uint8 shared[GRAPH_PAGE_SIZE_8K];
+    uint8 dir[GRAPH_PAGE_SIZE_8K];
+    uint8 data[GRAPH_PAGE_SIZE_8K];
+    uint8 fresh[GRAPH_PAGE_SIZE_8K];
+    graph_page_identity_t shared_id;
+    graph_page_identity_t dir_id;
+    graph_page_identity_t data_id;
+    graph_page_identity_t fresh_id;
+    graph_adj_descriptor_t root;
+    graph_adj_hit_t hits[64];
+    graph_adj_hit_t left[64];
+    graph_adj_hit_t right[64];
+    uint32 count = 0;
+    uint32 left_n = 0;
+    uint32 right_n = 0;
+    uint32 i;
+    uint16 slot = 0;
+    graph_vid_t owner = 1;
+    uint32 saved_next;
+
+    if (graph_excl_kind_ok(0, 0) || graph_excl_kind_ok(6, 0) || graph_excl_kind_ok(15, 1) ||
+        !graph_excl_kind_ok(GRAPH_OBJ_KIND_OWNER_LISTS, 1) || graph_excl_kind_ok(GRAPH_OBJ_KIND_DIR_ENTRY, 1) ||
+        !graph_excl_kind_ok(GRAPH_OBJ_KIND_DIR_ENTRY, 0)) {
+        return fail("kind");
+    }
+    if (graph_excl_locator_ok(GRAPH_OBJ_KIND_TYPE_LIST, 2, 1) ||
+        !graph_excl_locator_ok(GRAPH_OBJ_KIND_TYPE_LIST, 1, 1) ||
+        graph_excl_locator_ok(GRAPH_OBJ_KIND_DIR_ENTRY, 2, GRAPH_LOCATOR_DATA_PAGE) ||
+        !graph_excl_locator_ok(GRAPH_OBJ_KIND_DIR_ENTRY, 1, GRAPH_LOCATOR_DATA_PAGE) ||
+        !graph_excl_locator_ok(GRAPH_OBJ_KIND_SHARD_ARRAY, 2, 1)) {
+        return fail("locator");
+    }
+
+    fill_identity(&shared_id, 1, GRAPH_SEG_ADJ_DIRECTORY);
+    fill_identity(&dir_id, 2, GRAPH_SEG_ADJ_DIRECTORY);
+    fill_identity(&data_id, 1, GRAPH_SEG_ADJ_DATA);
+    fill_identity(&fresh_id, 2, GRAPH_SEG_ADJ_DATA);
+    if (graph_shared_format(shared, sizeof(shared), GRAPH_ADJ_DIR_OUT, &shared_id) != OG_SUCCESS) {
+        return fail("shared format");
+    }
+    for (i = 0; i < 32; i++) {
+        if (graph_packed_put(shared, sizeof(shared), owner, 7, 1, 100 + i, 1000 + i, &slot) != OG_SUCCESS) {
+            return fail("packed put");
+        }
+    }
+    if (!graph_excl_should_promote(shared, sizeof(shared), owner, 7)) {
+        return fail("should promote");
+    }
+    if (graph_promote_image(shared, sizeof(shared), owner, GRAPH_ADJ_DIR_OUT, 7, 1, 200, 2000, dir, sizeof(dir),
+        &dir_id, data, sizeof(data), &data_id, &root) != OG_SUCCESS) {
+        return fail("promote");
+    }
+    if (root.root.logical_page_no != 2 || root.root.object_slot != 0 || root.root.generation != 1) {
+        return fail("root");
+    }
+    {
+        graph_adj_dir_entry_t entry;
+        if (graph_excl_read_dir(dir, sizeof(dir), owner, GRAPH_ADJ_DIR_OUT, 1, 0, &entry) != OG_SUCCESS ||
+            entry.edge_type_id != 7 || entry.root_locator.object_slot != GRAPH_LOCATOR_DATA_PAGE ||
+            entry.shard_count != 1 || entry.edge_count != 33) {
+            return fail("dir entry");
+        }
+    }
+    if (graph_data_scan(data, sizeof(data), owner, GRAPH_ADJ_DIR_OUT, 7, 1, hits, 64, &count) != OG_SUCCESS ||
+        count != 33 || hits[32].eid != 2000) {
+        return fail("scan 33");
+    }
+
+    saved_next = ((graph_adj_data_page_header_t *)(data + GRAPH_PAGE_HEAD_SIZE + sizeof(graph_page_identity_t)))
+        ->next_page.logical_page_no;
+    if (graph_data_split(data, sizeof(data), fresh, sizeof(fresh), &fresh_id) != OG_SUCCESS) {
+        return fail("split");
+    }
+    if (((graph_adj_data_page_header_t *)(data + GRAPH_PAGE_HEAD_SIZE + sizeof(graph_page_identity_t)))
+        ->next_page.logical_page_no != saved_next) {
+        return fail("split kept next");
+    }
+    if (graph_data_scan(data, sizeof(data), owner, GRAPH_ADJ_DIR_OUT, 7, 1, left, 64, &left_n) != OG_SUCCESS ||
+        graph_data_scan(fresh, sizeof(fresh), owner, GRAPH_ADJ_DIR_OUT, 7, 1, right, 64, &right_n) != OG_SUCCESS ||
+        left_n + right_n != 33 || left_n == 0 || right_n == 0) {
+        return fail("split scan");
+    }
+    printf("graph excl ok\n");
+    return 0;
+}

@@ -979,6 +979,13 @@ status_t sql_parse_match_vertex(sql_stmt_t *stmt)
         }
         def->vertex_op = GRAPH_VERTEX_OP_MATCH_EDGE;
         OG_RETURN_IFERR(graph_parse_arrow(lex, def));
+        OG_RETURN_IFERR(lex_try_fetch(lex, "AS", &has_as));
+        if (has_as) {
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "OF"));
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "SCN"));
+            OG_RETURN_IFERR(lex_expected_fetch_uint64(lex, &def->as_of_scn));
+            def->as_of_set = 1;
+        }
         OG_RETURN_IFERR(lex_expected_fetch_word(lex, "RETURN"));
         OG_RETURN_IFERR(graph_parse_return_prop(lex, def));
         stmt->context->entry = def;
