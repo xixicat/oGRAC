@@ -354,6 +354,69 @@ status_t graph_packed_put(uint8 *page, uint32 page_size, graph_vid_t owner, uint
     }
 }
 
+status_t graph_packed_export(const uint8 *page, uint32 page_size, graph_vid_t owner, uint8 *image, uint16 *image_len)
+{
+    uint16 slot_index = 0;
+    graph_adj_object_slot_t *slot = NULL;
+
+    if (image == NULL || image_len == NULL ||
+        !graph_shared_owner_slot((uint8 *)page, page_size, owner, &slot_index)) {
+        return OG_ERROR;
+    }
+    slot = graph_shared_slot((uint8 *)page, page_size, slot_index);
+    if (slot == NULL || slot->object_length == 0 || slot->object_length > GRAPH_PACKED_MAX_BYTES ||
+        (uint32)slot->object_offset + slot->object_length > page_size) {
+        return OG_ERROR;
+    }
+    memcpy(image, page + slot->object_offset, slot->object_length);
+    *image_len = slot->object_length;
+    return OG_SUCCESS;
+}
+
+status_t graph_packed_adopt(uint8 *page, uint32 page_size, const uint8 *image, uint16 image_len, uint16 *object_slot)
+{
+    graph_adj_dir_page_header_t *header = graph_shared_header(page, page_size);
+    graph_shared_owner_header_t owner_hdr;
+    uint16 slot_index = 0;
+    status_t status;
+
+    if (header == NULL || image == NULL || object_slot == NULL || image_len < sizeof(owner_hdr) ||
+        image_len > GRAPH_PACKED_MAX_BYTES || header->owner_vid != 0 || header->directory_version != 0 ||
+        (header->flags & GRAPH_ADJ_F_SHARED) == 0) {
+        return OG_ERROR;
+    }
+    memcpy(&owner_hdr, image, sizeof(owner_hdr));
+    if (graph_shared_owner_slot(page, page_size, owner_hdr.owner_vid, &slot_index)) {
+        return OG_ERROR;
+    }
+    status = graph_packed_place(page, page_size, 0, 1, image, image_len);
+    if (status != OG_SUCCESS) {
+        return status;
+    }
+    *object_slot = (uint16)(graph_shared_header(page, page_size)->object_count - 1u);
+    return OG_SUCCESS;
+}
+
+status_t graph_packed_drop_owner(uint8 *page, uint32 page_size, graph_vid_t owner)
+{
+    graph_adj_dir_page_header_t *header = graph_shared_header(page, page_size);
+    uint16 slot_index = 0;
+    graph_adj_object_slot_t *slot = NULL;
+
+    if (header == NULL || !graph_shared_owner_slot(page, page_size, owner, &slot_index)) {
+        return OG_ERROR;
+    }
+    slot = graph_shared_slot(page, page_size, slot_index);
+    if (slot == NULL) {
+        return OG_ERROR;
+    }
+    slot->flags = (uint8)(slot->flags | GRAPH_OBJ_ST_DELETED);
+    if (header->live_object_count > 0) {
+        header->live_object_count--;
+    }
+    return OG_SUCCESS;
+}
+
 status_t graph_packed_object(const uint8 *page, uint32 page_size, uint16 object_slot, uint16 *offset, uint16 *length,
     uint16 *generation)
 {

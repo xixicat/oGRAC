@@ -211,6 +211,52 @@ status_t graph_dc_find_vertex_type(knl_handle_t handle, uint32 graph_id, const c
     return OG_SUCCESS;
 }
 
+typedef struct st_graph_find_vertex_id_ctx {
+    uint32 graph_id;
+    uint32 vertex_type_id;
+    bool32 found;
+    graph_vertex_type_ref_t *ref;
+} graph_find_vertex_id_ctx_t;
+
+static status_t graph_find_vertex_id_row(knl_cursor_t *cursor, void *ctx, bool32 *done)
+{
+    graph_find_vertex_id_ctx_t *find = (graph_find_vertex_id_ctx_t *)ctx;
+    uint32 status = graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_STATUS);
+
+    if (graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_GRAPH_ID) != find->graph_id ||
+        graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_VERTEX_TYPE_ID) != find->vertex_type_id) {
+        return OG_SUCCESS;
+    }
+    if (status == GRAPH_OBJ_DROPPED) {
+        return OG_SUCCESS;
+    }
+    find->found = OG_TRUE;
+    find->ref->vertex_type_id = find->vertex_type_id;
+    find->ref->namespace_id = graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_NAMESPACE_ID);
+    find->ref->label_id = graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_LABEL_ID);
+    find->ref->schema_layout_id = graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_CURRENT_SCHEMA_LAYOUT_ID);
+    find->ref->property_table_id = graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_PROPERTY_TABLE_ID);
+    find->ref->status = status;
+    *done = OG_TRUE;
+    return OG_SUCCESS;
+}
+
+status_t graph_dc_find_vertex_type_id(knl_handle_t handle, uint32 graph_id, uint32 vertex_type_id, bool32 *found,
+    graph_vertex_type_ref_t *ref)
+{
+    graph_find_vertex_id_ctx_t ctx;
+
+    ctx.graph_id = graph_id;
+    ctx.vertex_type_id = vertex_type_id;
+    ctx.found = OG_FALSE;
+    ctx.ref = ref;
+    *found = OG_FALSE;
+    OG_RETURN_IFERR(graph_for_each_row((knl_session_t *)handle, SYS_GRAPH_VERTEX_TYPE_ID, OG_TRUE,
+        graph_find_vertex_id_row, &ctx));
+    *found = ctx.found;
+    return OG_SUCCESS;
+}
+
 typedef struct st_graph_find_edge_ctx {
     uint32 graph_id;
     const char *name;

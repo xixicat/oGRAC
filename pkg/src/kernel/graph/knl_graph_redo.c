@@ -194,11 +194,35 @@ void print_graph_undo_alloc(log_entry_t *log)
         redo->page_id.page, (uint32)redo->slot_id, (uint32)redo->free_hint, (uint32)redo->used_slots);
 }
 
+void graph_apply_page_bytes(knl_session_t *session, char *page, uint16 offset, const char *src, uint16 size)
+{
+    uint32 page_size;
+    uint32 pcn_at;
+    uint32 tail_at;
+    uint32 i;
+
+    if (session == NULL || page == NULL || src == NULL || size == 0) {
+        return;
+    }
+    page_size = DEFAULT_PAGE_SIZE(session);
+    pcn_at = (uint32)OFFSET_OF(page_head_t, pcn);
+    tail_at = page_size - (uint32)sizeof(page_tail_t);
+    if ((uint32)offset + size > page_size) {
+        return;
+    }
+    for (i = 0; i < size; i++) {
+        uint32 at = (uint32)offset + i;
+        if ((at >= pcn_at && at < pcn_at + sizeof(uint32)) || at >= tail_at) {
+            continue;
+        }
+        page[at] = src[i];
+    }
+}
+
 void rd_graph_update_bytes(knl_session_t *session, log_entry_t *log)
 {
     rd_graph_update_bytes_t *redo = NULL;
     uint32 payload;
-    errno_t ret;
 
     if (session == NULL || session->curr_page == NULL || log == NULL) {
         return;
@@ -212,9 +236,8 @@ void rd_graph_update_bytes(knl_session_t *session, log_entry_t *log)
         (uint32)redo->offset + redo->size > DEFAULT_PAGE_SIZE(session)) {
         return;
     }
-    ret = memcpy_sp((char *)session->curr_page + redo->offset, DEFAULT_PAGE_SIZE(session) - redo->offset,
+    graph_apply_page_bytes(session, (char *)session->curr_page, redo->offset,
         log->data + sizeof(rd_graph_update_bytes_t), redo->size);
-    knl_securec_check(ret);
 }
 
 void print_graph_update_bytes(log_entry_t *log)
@@ -416,9 +439,7 @@ void graph_undo_update_bytes(knl_session_t *session, undo_row_t *row, undo_page_
         buf_leave_page(session, OG_FALSE);
         return;
     }
-    ret = memcpy_sp((char *)CURR_PAGE(session) + undo->offset, DEFAULT_PAGE_SIZE(session) - undo->offset, image,
-        undo->size);
-    knl_securec_check(ret);
+    graph_apply_page_bytes(session, (char *)CURR_PAGE(session), undo->offset, image, undo->size);
     ret = memset_sp(&redo, sizeof(redo), 0, sizeof(redo));
     knl_securec_check(ret);
     redo.page_id = page_id;

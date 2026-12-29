@@ -35,12 +35,14 @@ extern "C" {
 
 #define GRAPH_SCHEMA_LEN 68
 #define GRAPH_NAME_LEN 129
+#define GRAPH_PROP_VALUE_LEN 512
 #define GRAPH_MAX_PROPS 32
+#define GRAPH_MAX_LABELS 8
 #define GRAPH_MAX_PART_KEYS 8
 
 typedef struct st_graph_prop_def {
     char name[GRAPH_NAME_LEN];
-    char value[GRAPH_NAME_LEN];
+    char value[GRAPH_PROP_VALUE_LEN];
     uint16 datatype;
     uint16 size;
     uint8 nullable;
@@ -79,6 +81,9 @@ typedef struct st_graph_ddl_def {
     char src_key[GRAPH_NAME_LEN];
     char dst_key[GRAPH_NAME_LEN];
     uint8 edge_dir;
+    uint32 extra_label_count;
+    char extra_labels[GRAPH_MAX_LABELS][GRAPH_NAME_LEN];
+    void *cypher_query;
 } graph_ddl_def_t;
 
 status_t knl_create_graph(knl_handle_t session, graph_ddl_def_t *def);

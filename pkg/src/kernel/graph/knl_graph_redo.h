@@ -110,6 +110,7 @@ void rd_graph_free_dir(knl_session_t *session, log_entry_t *log);
 void print_graph_free_dir(log_entry_t *log);
 void graph_undo_alloc_slot(knl_session_t *session, undo_row_t *row, undo_page_t *page, int32 slot);
 void graph_undo_update_bytes(knl_session_t *session, undo_row_t *row, undo_page_t *page, int32 slot);
+void graph_apply_page_bytes(knl_session_t *session, char *page, uint16 offset, const char *src, uint16 size);
 
 #ifdef __cplusplus
 }

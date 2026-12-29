@@ -202,7 +202,8 @@ static status_t graph_resolve_values(knl_session_t *session, graph_ddl_def_t *de
         if (def->props[i].value[0] != '$') {
             continue;
         }
-        if (graph_bind_get(session->id, def->props[i].value + 1, def->props[i].value, GRAPH_NAME_LEN) != OG_SUCCESS) {
+        if (graph_bind_get(session->id, def->props[i].value + 1, def->props[i].value, GRAPH_PROP_VALUE_LEN) !=
+            OG_SUCCESS) {
             return OG_ERROR;
         }
     }
@@ -735,6 +736,9 @@ static status_t graph_put_typed(row_assist_t *ra, knl_column_t *column, const ch
     }
     if (column->datatype == OG_TYPE_INTEGER || column->datatype == OG_TYPE_UINT32) {
         return row_put_int32(ra, (int32)strtol(value, NULL, 10));
+    }
+    if (column->datatype == OG_TYPE_REAL || column->datatype == OG_TYPE_FLOAT) {
+        return row_put_real(ra, strtod(value, NULL));
     }
     return row_put_str(ra, value);
 }
@@ -1510,6 +1514,116 @@ status_t graph_idmap_lookup(knl_handle_t handle, const char *graph_name, uint32 
     return OG_SUCCESS;
 }
 
+static status_t graph_resolve_create_labels(knl_session_t *session, graph_ddl_def_t *def)
+{
+    char names[GRAPH_MAX_LABELS + 1][GRAPH_NAME_LEN];
+    uint32 count = 1;
+    uint32 i;
+    uint32 type_at = GRAPH_MAX_LABELS + 1;
+    uint32 type_count = 0;
+    graph_ref_t graph;
+    bool32 found = OG_FALSE;
+
+    if (def->extra_label_count == 0) {
+        return OG_SUCCESS;
+    }
+    graph_copy_name(names[0], GRAPH_NAME_LEN, def->object_name);
+    for (i = 0; i < def->extra_label_count; i++) {
+        graph_copy_name(names[count], GRAPH_NAME_LEN, def->extra_labels[i]);
+        count++;
+    }
+    OG_RETURN_IFERR(graph_dc_open(session));
+    if (graph_dc_find_graph(session, def->graph_name, OG_FALSE, &found, &graph) != OG_SUCCESS || !found) {
+        graph_dc_close(session);
+        OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "graph", def->graph_name);
+        return OG_ERROR;
+    }
+    for (i = 0; i < count; i++) {
+        graph_vertex_type_ref_t type_ref;
+        bool32 type_found = OG_FALSE;
+        if (graph_dc_find_vertex_type(session, graph.graph_id, names[i], OG_FALSE, &type_found, &type_ref) !=
+            OG_SUCCESS) {
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+        if (type_found) {
+            type_at = i;
+            type_count++;
+        }
+    }
+    graph_dc_close(session);
+    if (type_count != 1) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "vertex type label");
+        return OG_ERROR;
+    }
+    graph_copy_name(def->object_name, GRAPH_NAME_LEN, names[type_at]);
+    def->extra_label_count = 0;
+    for (i = 0; i < count; i++) {
+        if (i == type_at) {
+            continue;
+        }
+        graph_copy_name(def->extra_labels[def->extra_label_count], GRAPH_NAME_LEN, names[i]);
+        def->extra_label_count++;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t graph_attach_label_bits(knl_session_t *session, graph_ddl_def_t *def, uint32 graph_id,
+    uint32 vertex_type_id, uint32 *label_set_id)
+{
+    uint32 i;
+
+    if (def->extra_label_count == 0) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(graph_dc_open(session));
+    for (i = 0; i < def->extra_label_count; i++) {
+        graph_label_ref_t extra;
+        bool32 found = OG_FALSE;
+        if (graph_dc_find_label(session, graph_id, def->extra_labels[i], OG_FALSE, &found, &extra) != OG_SUCCESS) {
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+        if (!found || extra.vertex_type_id != vertex_type_id || extra.role != GRAPH_LABEL_ROLE_LABEL ||
+            extra.common_ordinal >= GRAPH_COMMON_LABEL_LIMIT || extra.common_ordinal == GRAPH_COMMON_ORDINAL_NONE) {
+            graph_dc_close(session);
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "common label");
+            return OG_ERROR;
+        }
+        *label_set_id |= 1u << extra.common_ordinal;
+    }
+    graph_dc_close(session);
+    return OG_SUCCESS;
+}
+
+static status_t graph_insert_extra_labels(knl_session_t *session, graph_ddl_def_t *def, knl_dictionary_t *label_dc,
+    uint32 graph_id, uint32 vertex_type_id, uint32 partition, int64 vid, uint32 type_label_id)
+{
+    uint32 i;
+
+    (void)type_label_id;
+    if (def->extra_label_count == 0) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(graph_dc_open(session));
+    for (i = 0; i < def->extra_label_count; i++) {
+        graph_label_ref_t extra;
+        bool32 found = OG_FALSE;
+        if (graph_dc_find_label(session, graph_id, def->extra_labels[i], OG_FALSE, &found, &extra) != OG_SUCCESS ||
+            !found || extra.vertex_type_id != vertex_type_id) {
+            graph_dc_close(session);
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "common label");
+            return OG_ERROR;
+        }
+        if (graph_insert_label_row(session, label_dc, extra.label_id, partition, vid) != OG_SUCCESS) {
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+    }
+    graph_dc_close(session);
+    return OG_SUCCESS;
+}
+
 status_t graph_create_vertex(knl_handle_t handle, graph_ddl_def_t *def, graph_vid_t *vid)
 {
     knl_session_t *session = (knl_session_t *)handle;
@@ -1540,11 +1654,13 @@ status_t graph_create_vertex(knl_handle_t handle, graph_ddl_def_t *def, graph_vi
     }
     OG_RETURN_IFERR(graph_resolve_values(session, def));
     OG_RETURN_IFERR(graph_pick_external(def));
+    OG_RETURN_IFERR(graph_resolve_create_labels(session, def));
     OG_RETURN_IFERR(graph_load_meta(session, def, &graph, &type_ref, &label));
     partition = graph_hash_text(def->external_id) % graph.virtual_partitions;
     def->map_partition = partition;
     def->map_kind = GRAPH_SEG_VERTEX;
     label_set_id = 1u << label.common_ordinal;
+    OG_RETURN_IFERR(graph_attach_label_bits(session, def, graph.graph_id, type_ref.vertex_type_id, &label_set_id));
     OG_RETURN_IFERR(graph_ensure_indexes(session, def, graph.graph_id));
     if (session->rm->txn == NULL && tx_begin(session) != OG_SUCCESS) {
         return OG_ERROR;
@@ -1600,6 +1716,10 @@ status_t graph_create_vertex(knl_handle_t handle, graph_ddl_def_t *def, graph_vi
     }
     if (status == OG_SUCCESS) {
         status = graph_insert_label_row(session, &label_dc, label.label_id, partition, (int64)(*vid));
+    }
+    if (status == OG_SUCCESS) {
+        status = graph_insert_extra_labels(session, def, &label_dc, graph.graph_id, type_ref.vertex_type_id, partition,
+            (int64)(*vid), label.label_id);
     }
     if (opened_prop) {
         knl_close_dc(&prop_dc);
@@ -1841,4 +1961,178 @@ status_t knl_graph_vertex_exec(knl_handle_t handle, graph_ddl_def_t *def)
     }
     OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph vertex op");
     return OG_ERROR;
+}
+
+static void graph_format_column(knl_column_t *column, knl_cursor_t *cursor, uint32 col, char *out, uint32 cap,
+    bool32 *is_null)
+{
+    uint32 size = CURSOR_COLUMN_SIZE(cursor, col);
+    const char *data = (const char *)CURSOR_COLUMN_DATA(cursor, col);
+    int n;
+
+    *is_null = OG_TRUE;
+    out[0] = '\0';
+    if (size == OG_NULL_VALUE_LEN) {
+        return;
+    }
+    *is_null = OG_FALSE;
+    if (column->datatype == OG_TYPE_BIGINT && size == sizeof(int64)) {
+        n = snprintf_s(out, cap, cap - 1, "%lld", (long long)(*(int64 *)data));
+    } else if ((column->datatype == OG_TYPE_INTEGER || column->datatype == OG_TYPE_UINT32) && size == sizeof(int32)) {
+        n = snprintf_s(out, cap, cap - 1, "%d", *(int32 *)data);
+    } else if (column->datatype == OG_TYPE_REAL && size == sizeof(double)) {
+        n = snprintf_s(out, cap, cap - 1, "%.17g", *(double *)data);
+    } else if (column->datatype == OG_TYPE_FLOAT && size == sizeof(float)) {
+        n = snprintf_s(out, cap, cap - 1, "%.9g", (double)(*(float *)data));
+    } else {
+        if (size >= cap) {
+            size = cap - 1;
+        }
+        if (memcpy_sp(out, cap, data, size) != EOK) {
+            out[0] = '\0';
+            *is_null = OG_TRUE;
+            return;
+        }
+        out[size] = '\0';
+        return;
+    }
+    if (n < 0) {
+        out[0] = '\0';
+        *is_null = OG_TRUE;
+    }
+}
+
+status_t graph_query_vertex_prop(knl_handle_t handle, const char *schema, uint32 property_table_id, rowid_t rowid,
+    const char *prop_name, uint64 query_scn, char *out, uint32 cap, bool32 *is_null)
+{
+    knl_session_t *session = (knl_session_t *)handle;
+    knl_dictionary_t dc;
+    knl_cursor_t *cursor = NULL;
+    dc_entity_t *entity = NULL;
+    bool32 found = OG_FALSE;
+    uint32 i;
+
+    *is_null = OG_TRUE;
+    out[0] = '\0';
+    if (property_table_id == 0 || IS_INVALID_ROWID(rowid) || prop_name == NULL) {
+        return OG_SUCCESS;
+    }
+    {
+        uint32 uid = session->uid;
+        dc_user_t *user = NULL;
+        text_t owner;
+        char schema_buf[GRAPH_SCHEMA_LEN];
+
+        if (schema != NULL && schema[0] != '\0') {
+            graph_copy_name(schema_buf, sizeof(schema_buf), schema);
+            cm_str2text(schema_buf, &owner);
+            if (dc_open_user(session, &owner, &user) == OG_SUCCESS && user != NULL) {
+                uid = user->desc.id;
+            }
+        }
+        if (knl_open_dc_by_id(session, uid, property_table_id, &dc, OG_FALSE) != OG_SUCCESS) {
+            cm_reset_error();
+            return OG_SUCCESS;
+        }
+    }
+    entity = DC_ENTITY(&dc);
+    CM_SAVE_STACK(session->stack);
+    cursor = knl_push_cursor(session);
+    cursor->action = CURSOR_ACTION_SELECT;
+    cursor->scan_mode = SCAN_MODE_ROWID;
+    cursor->rowid = rowid;
+    if (knl_open_cursor(session, cursor, &dc) != OG_SUCCESS) {
+        knl_close_cursor(session, cursor);
+        CM_RESTORE_STACK(session->stack);
+        knl_close_dc(&dc);
+        return OG_ERROR;
+    }
+    cursor->isolevel = ISOLATION_CURR_COMMITTED;
+    cursor->query_scn = query_scn == 0 ? DB_CURR_SCN(session) : query_scn;
+    cursor->ssn = (session->rm == NULL) ? 1 : session->rm->ssn + 1;
+    if (knl_fetch_by_rowid(session, cursor, &found) != OG_SUCCESS) {
+        knl_close_cursor(session, cursor);
+        CM_RESTORE_STACK(session->stack);
+        knl_close_dc(&dc);
+        return OG_ERROR;
+    }
+    if (found) {
+        for (i = GRAPH_FIXED_PROP_COLS; i < entity->column_count; i++) {
+            knl_column_t *column = DC_GET_COLUMN_PTR(entity, i);
+            if (column == NULL || column->name == NULL || !graph_name_eq(column->name, prop_name)) {
+                continue;
+            }
+            graph_format_column(column, cursor, i, out, cap, is_null);
+            break;
+        }
+    }
+    knl_close_cursor(session, cursor);
+    CM_RESTORE_STACK(session->stack);
+    knl_close_dc(&dc);
+    return OG_SUCCESS;
+}
+
+status_t graph_query_label_scan(knl_handle_t handle, const char *schema, uint32 graph_id, uint32 label_id,
+    uint64 query_scn, graph_vid_t *vids, uint32 cap, uint32 *count)
+{
+    knl_session_t *session = (knl_session_t *)handle;
+    graph_ddl_def_t def;
+    knl_dictionary_t dc;
+    knl_cursor_t *cursor = NULL;
+    char table_name[GRAPH_NAME_LEN];
+    errno_t err;
+
+    *count = 0;
+    err = memset_sp(&def, sizeof(def), 0, sizeof(def));
+    knl_securec_check(err);
+    if (schema != NULL) {
+        graph_copy_name(def.schema, GRAPH_SCHEMA_LEN, schema);
+    }
+    OG_RETURN_IFERR(graph_make_table_name(table_name, sizeof(table_name), "G_LABEL", graph_id));
+    OG_RETURN_IFERR(graph_open_table(session, &def, table_name, &dc));
+    if (query_scn == 0) {
+        knl_set_session_scn(session, OG_INVALID_ID64);
+        query_scn = session->query_scn;
+    } else {
+        knl_set_session_scn(session, query_scn);
+    }
+    CM_SAVE_STACK(session->stack);
+    cursor = knl_push_cursor(session);
+    cursor->action = CURSOR_ACTION_SELECT;
+    cursor->scan_mode = SCAN_MODE_TABLE_FULL;
+    if (knl_open_cursor(session, cursor, &dc) != OG_SUCCESS) {
+        knl_close_cursor(session, cursor);
+        CM_RESTORE_STACK(session->stack);
+        knl_close_dc(&dc);
+        return OG_ERROR;
+    }
+    cursor->query_scn = query_scn;
+    cursor->ssn = (session->rm == NULL) ? 1 : session->rm->ssn + 1;
+    for (;;) {
+        if (knl_fetch(session, cursor) != OG_SUCCESS) {
+            knl_close_cursor(session, cursor);
+            CM_RESTORE_STACK(session->stack);
+            knl_close_dc(&dc);
+            return OG_ERROR;
+        }
+        if (cursor->eof) {
+            break;
+        }
+        if (CURSOR_COLUMN_SIZE(cursor, 0) == sizeof(uint32) &&
+            *(uint32 *)CURSOR_COLUMN_DATA(cursor, 0) == label_id) {
+            if (*count >= cap) {
+                knl_close_cursor(session, cursor);
+                CM_RESTORE_STACK(session->stack);
+                knl_close_dc(&dc);
+                OG_THROW_ERROR(ERR_INVALID_PARAMETER, "label scan capacity");
+                return OG_ERROR;
+            }
+            vids[*count] = (graph_vid_t)graph_cursor_i64(cursor, 2);
+            (*count)++;
+        }
+    }
+    knl_close_cursor(session, cursor);
+    CM_RESTORE_STACK(session->stack);
+    knl_close_dc(&dc);
+    return OG_SUCCESS;
 }

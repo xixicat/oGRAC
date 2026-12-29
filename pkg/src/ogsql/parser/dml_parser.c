@@ -49,6 +49,8 @@
 #include "ogsql_merge_parser.h"
 #include "ogsql_cache.h"
 #include "ddl_parser.h"
+#include "knl_graph_ddl.h"
+#include "cypher_parse.h"
 #include "expl_executor.h"
 #include "dml_parser.h"
 
@@ -1642,6 +1644,17 @@ status_t ogsql_parse_explain_sql(sql_stmt_t *stmt, word_t *leader_word)
 
     if (lang_type == LANG_DML) {
         status = sql_parse_dml(stmt, leader_word);
+    } else if (lang_type == LANG_DDL && leader_word->text.str != NULL &&
+        cm_text_str_equal_ins(&leader_word->text.value, "MATCH")) {
+        OG_RETURN_IFERR(sql_alloc_context(stmt));
+        status = sql_parse_match_vertex(stmt);
+        if (status == OG_SUCCESS) {
+            graph_ddl_def_t *def = (graph_ddl_def_t *)stmt->context->entry;
+            cypher_query_t *query = def == NULL ? NULL : (cypher_query_t *)def->cypher_query;
+            if (query != NULL) {
+                query->explain = 1;
+            }
+        }
     } else if (lang_type == LANG_DDL && leader_word->id == KEY_WORD_CREATE) {
         loc = lex->loc;
         status = sql_parse_ddl(stmt, leader_word);

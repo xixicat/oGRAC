@@ -1,0 +1,161 @@
+#ifndef __CYPHER_PARSE_H__
+#define __CYPHER_PARSE_H__
+
+#include "cm_defs.h"
+#include "knl_session.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CYPHER_NAME 64
+#define CYPHER_TEXT 512
+#define CYPHER_MAX_LABEL 8
+#define CYPHER_MAX_PROP 16
+#define CYPHER_MAX_NODE 8
+#define CYPHER_MAX_REL 7
+#define CYPHER_MAX_PAT 4
+#define CYPHER_MAX_EXPR 96
+#define CYPHER_MAX_RET 16
+#define CYPHER_MAX_ORDER 8
+#define CYPHER_MAX_ROW 200000
+#define CYPHER_MAX_COL 16
+
+enum {
+    CYPHER_EXPR_NONE = 0,
+    CYPHER_EXPR_LITERAL,
+    CYPHER_EXPR_PARAM,
+    CYPHER_EXPR_PROP,
+    CYPHER_EXPR_ID,
+    CYPHER_EXPR_COALESCE,
+    CYPHER_EXPR_TOINTEGER,
+    CYPHER_EXPR_LENGTH,
+    CYPHER_EXPR_CMP,
+    CYPHER_EXPR_AND,
+    CYPHER_EXPR_OR,
+    CYPHER_EXPR_NOT,
+    CYPHER_EXPR_ISNULL,
+    CYPHER_EXPR_ALL,
+    CYPHER_EXPR_AGGR,
+    CYPHER_EXPR_VAR
+};
+
+enum {
+    CYPHER_CMP_EQ = 1,
+    CYPHER_CMP_NE,
+    CYPHER_CMP_LT,
+    CYPHER_CMP_LE,
+    CYPHER_CMP_GT,
+    CYPHER_CMP_GE
+};
+
+enum {
+    CYPHER_AGGR_COUNT = 1,
+    CYPHER_AGGR_SUM,
+    CYPHER_AGGR_MIN,
+    CYPHER_AGGR_MAX,
+    CYPHER_AGGR_AVG
+};
+
+typedef struct st_cypher_expr {
+    uint8 kind;
+    uint8 cmp;
+    uint8 aggr;
+    uint8 is_null_check;
+    uint8 not_null;
+    int32 left;
+    int32 right;
+    int32 arg;
+    char text[CYPHER_TEXT];
+    char var[CYPHER_NAME];
+    char prop[CYPHER_NAME];
+} cypher_expr_t;
+
+typedef struct st_cypher_node {
+    char var[CYPHER_NAME];
+    char labels[CYPHER_MAX_LABEL][CYPHER_NAME];
+    uint32 label_count;
+    char prop_name[CYPHER_MAX_PROP][CYPHER_NAME];
+    char prop_value[CYPHER_MAX_PROP][CYPHER_TEXT];
+    uint8 prop_is_param[CYPHER_MAX_PROP];
+    uint32 prop_count;
+    uint32 label_id[CYPHER_MAX_LABEL];
+    uint32 label_ordinal[CYPHER_MAX_LABEL];
+    uint32 vertex_type_id;
+    uint32 namespace_id;
+    uint32 property_table_id;
+} cypher_node_t;
+
+typedef struct st_cypher_rel {
+    char var[CYPHER_NAME];
+    char type[CYPHER_NAME];
+    uint8 dir;
+    uint8 min_hops;
+    uint8 max_hops;
+    uint32 edge_type_id;
+    uint32 src_type_id;
+    uint32 dst_type_id;
+    uint16 schema_layout_id;
+    uint32 property_table_id;
+} cypher_rel_t;
+
+typedef struct st_cypher_pattern {
+    char path_var[CYPHER_NAME];
+    cypher_node_t nodes[CYPHER_MAX_NODE];
+    cypher_rel_t rels[CYPHER_MAX_REL];
+    uint32 node_count;
+    uint32 rel_count;
+} cypher_pattern_t;
+
+typedef struct st_cypher_ret {
+    int32 expr;
+    char alias[CYPHER_NAME];
+} cypher_ret_t;
+
+typedef struct st_cypher_order {
+    int32 expr;
+    uint8 desc;
+} cypher_order_t;
+
+typedef struct st_cypher_query {
+    uint8 explain;
+    uint8 distinct;
+    uint8 has_skip;
+    uint8 has_limit;
+    uint32 skip;
+    uint32 limit;
+    uint32 pattern_count;
+    cypher_pattern_t patterns[CYPHER_MAX_PAT];
+    int32 where_expr;
+    uint32 expr_count;
+    cypher_expr_t exprs[CYPHER_MAX_EXPR];
+    uint32 ret_count;
+    cypher_ret_t rets[CYPHER_MAX_RET];
+    uint32 order_count;
+    cypher_order_t orders[CYPHER_MAX_ORDER];
+    uint32 graph_id;
+    uint32 virtual_partitions;
+    uint64 query_scn;
+    uint64 as_of_scn;
+    uint8 as_of_set;
+    char graph_name[129];
+    char schema[68];
+    uint32 row_count;
+    uint32 col_count;
+    uint32 sent_rows;
+    char *cells;
+    uint8 *nulls;
+    char col_name[CYPHER_MAX_COL][CYPHER_NAME];
+} cypher_query_t;
+
+bool32 cypher_is_legacy_match(const char *sql, uint32 len);
+status_t cypher_parse_query(const char *sql, uint32 len, cypher_query_t *query);
+status_t cypher_bind_query(knl_handle_t session, const char *graph_name, const char *schema, cypher_query_t *query);
+status_t cypher_execute_query(knl_handle_t session, cypher_query_t *query);
+status_t cypher_explain_text(const cypher_query_t *query, char *out, uint32 cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

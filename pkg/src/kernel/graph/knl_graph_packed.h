@@ -30,6 +30,9 @@ status_t graph_packed_object(const uint8 *page, uint32 page_size, uint16 object_
     uint16 *generation);
 status_t graph_packed_read(const uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, uint32 index,
     graph_vid_t *neighbor, graph_eid_t *eid);
+status_t graph_packed_export(const uint8 *page, uint32 page_size, graph_vid_t owner, uint8 *image, uint16 *image_len);
+status_t graph_packed_adopt(uint8 *page, uint32 page_size, const uint8 *image, uint16 image_len, uint16 *object_slot);
+status_t graph_packed_drop_owner(uint8 *page, uint32 page_size, graph_vid_t owner);
 
 #ifdef __cplusplus
 }

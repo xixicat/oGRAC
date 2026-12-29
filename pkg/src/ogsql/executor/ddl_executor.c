@@ -39,6 +39,7 @@
 #include "ddl_executor.h"
 #include "knl_graph_ddl.h"
 #include "knl_graph_vertex.h"
+#include "cypher_exec.h"
 #include "knl_graph_dc.h"
 #if defined(_DEBUG) || defined(DEBUG) || defined(DB_DEBUG_VERSION)
 #include "var_inc.h"
@@ -968,6 +969,9 @@ static status_t sql_execute_graph_vertex(sql_stmt_t *ogsql_stmt)
             OG_THROW_ERROR(ERR_SYSTEM_CALL, err);
             return OG_ERROR;
         }
+    }
+    if (def->vertex_op == GRAPH_VERTEX_OP_QUERY) {
+        return cypher_run_statement(ogsql_stmt);
     }
     return knl_graph_vertex_exec(&ogsql_stmt->session->knl_session, def);
 }

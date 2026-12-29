@@ -25,9 +25,13 @@
 #include "ddl_parser.h"
 #include "knl_graph_ddl.h"
 #include "knl_graph_vertex.h"
+#include "cypher_parse.h"
+#include "cypher_exec.h"
+#include "ogsql_parser.h"
 #include "cm_lex.h"
 #include "cm_text.h"
 #include "cm_error.h"
+#include <stdlib.h>
 #include <string.h>
 
 static status_t graph_copy_word(word_t *word, char *dst, uint32 dst_size)
@@ -633,11 +637,29 @@ static status_t graph_scan_pattern(const char *text, uint32 len, graph_ddl_def_t
     }
     cursor = graph_skip_space(cursor + 1, end);
     start = cursor;
-    while (cursor < end && *cursor != ' ' && *cursor != '{' && *cursor != '\n' && *cursor != '\r' && *cursor != '\t') {
+    while (cursor < end && *cursor != ' ' && *cursor != '{' && *cursor != ':' && *cursor != '\n' && *cursor != '\r' &&
+        *cursor != '\t') {
         cursor++;
     }
     OG_RETURN_IFERR(graph_copy_span(def->object_name, GRAPH_NAME_LEN, start, (uint32)(cursor - start)));
     cursor = graph_skip_space(cursor, end);
+    def->extra_label_count = 0;
+    while (cursor < end && *cursor == ':') {
+        cursor = graph_skip_space(cursor + 1, end);
+        start = cursor;
+        while (cursor < end && *cursor != ' ' && *cursor != '{' && *cursor != ':' && *cursor != '\n' &&
+            *cursor != '\r' && *cursor != '\t') {
+            cursor++;
+        }
+        if (def->extra_label_count >= GRAPH_MAX_LABELS) {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "too many labels");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(graph_copy_span(def->extra_labels[def->extra_label_count], GRAPH_NAME_LEN, start,
+            (uint32)(cursor - start)));
+        def->extra_label_count++;
+        cursor = graph_skip_space(cursor, end);
+    }
     if (cursor >= end || *cursor != '{') {
         OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "vertex properties expected");
         return OG_ERROR;
@@ -646,7 +668,7 @@ static status_t graph_scan_pattern(const char *text, uint32 len, graph_ddl_def_t
     while (cursor < end) {
         const char *name;
         uint32 name_len;
-        char value[GRAPH_NAME_LEN];
+        char value[GRAPH_PROP_VALUE_LEN];
         cursor = graph_skip_space(cursor, end);
         if (cursor < end && (*cursor == '}' || *cursor == '\0')) {
             break;
@@ -664,15 +686,29 @@ static status_t graph_scan_pattern(const char *text, uint32 len, graph_ddl_def_t
         cursor = graph_skip_space(cursor + 1, end);
         if (cursor < end && (*cursor == '\'' || *cursor == '"')) {
             char quote = *cursor;
+            uint32 n = 0;
             cursor++;
-            start = cursor;
-            while (cursor < end && *cursor != quote) {
-                cursor++;
+            while (cursor < end) {
+                if (*cursor == quote) {
+                    if (cursor + 1 < end && cursor[1] == quote) {
+                        if (n + 1 >= sizeof(value)) {
+                            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "property value too long");
+                            return OG_ERROR;
+                        }
+                        value[n++] = quote;
+                        cursor += 2;
+                        continue;
+                    }
+                    cursor++;
+                    break;
+                }
+                if (n + 1 >= sizeof(value)) {
+                    OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "property value too long");
+                    return OG_ERROR;
+                }
+                value[n++] = *cursor++;
             }
-            OG_RETURN_IFERR(graph_copy_span(value, sizeof(value), start, (uint32)(cursor - start)));
-            if (cursor < end && *cursor == quote) {
-                cursor++;
-            }
+            value[n] = '\0';
         } else if (cursor < end && *cursor == '$') {
             start = cursor;
             cursor++;
@@ -693,7 +729,8 @@ static status_t graph_scan_pattern(const char *text, uint32 len, graph_ddl_def_t
             return OG_ERROR;
         }
         OG_RETURN_IFERR(graph_copy_span(def->props[def->prop_count].name, GRAPH_NAME_LEN, name, name_len));
-        OG_RETURN_IFERR(graph_copy_span(def->props[def->prop_count].value, GRAPH_NAME_LEN, value, (uint32)strlen(value)));
+        OG_RETURN_IFERR(graph_copy_span(def->props[def->prop_count].value, GRAPH_PROP_VALUE_LEN, value,
+            (uint32)strlen(value)));
         def->prop_count++;
         cursor = graph_skip_space(cursor, end);
         if (cursor < end && *cursor == ',') {
@@ -924,6 +961,23 @@ status_t sql_parse_match_vertex(sql_stmt_t *stmt)
     bool32 comma = OG_FALSE;
     bool32 dash = OG_FALSE;
     bool32 inbound = OG_FALSE;
+    sql_text_t *sql = sql_current_parse_text(stmt);
+    cypher_query_t *query = NULL;
+
+    if (sql != NULL && !cypher_is_legacy_match(sql->value.str, sql->value.len)) {
+        OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
+        query = (cypher_query_t *)malloc(sizeof(cypher_query_t));
+        if (query == NULL) {
+            OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)sizeof(cypher_query_t), "cypher query");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(cypher_parse_query(sql->value.str, sql->value.len, query));
+        def->vertex_op = GRAPH_VERTEX_OP_QUERY;
+        def->cypher_query = query;
+        stmt->context->entry = def;
+        stmt->context->type = OGSQL_TYPE_GRAPH_VERTEX;
+        return cypher_prepare_columns(stmt, query);
+    }
 
     OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
     def->vertex_op = GRAPH_VERTEX_OP_MATCH;
