@@ -73,7 +73,7 @@ typedef struct st_graph_ddl_def {
     char external_id[GRAPH_NAME_LEN];
     char return_prop[GRAPH_NAME_LEN];
     char bind_name[64];
-    char bind_value[GRAPH_NAME_LEN];
+    char bind_value[1024];
     uint32 vertex_op;
     uint32 vertex_count;
     uint64 as_of_scn;

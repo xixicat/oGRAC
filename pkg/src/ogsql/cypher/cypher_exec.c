@@ -4,6 +4,8 @@
 #include "knl_graph_dc.h"
 #include "knl_graph_ddl.h"
 #include "knl_graph_edge.h"
+#include "knl_database.h"
+#include "knl_extern_table_defs.h"
 #include "cm_error.h"
 #include "dml_parser.h"
 
@@ -15,7 +17,7 @@
 #include <time.h>
 
 #define CYPHER_BIND_CAP 16
-#define CYPHER_WORK_CAP 8000
+#define CYPHER_WORK_CAP 65536
 
 enum {
     CYPHER_VAL_NULL = 0,
@@ -32,6 +34,7 @@ typedef struct st_cypher_val {
     uint8 kind;
     uint8 is_null;
     char text[CYPHER_TEXT];
+    char *heap;
     graph_vid_t vid;
     graph_eid_t eid;
     uint32 type_id;
@@ -69,7 +72,7 @@ typedef struct st_cypher_row {
 static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cypher_row_t *row, int32 expr,
     cypher_val_t *out);
 static status_t cypher_match_pattern(knl_session_t *session, cypher_query_t *query, const cypher_pattern_t *pattern,
-    cypher_row_t *in_rows, uint32 in_count, cypher_row_t *out_rows, uint32 cap, uint32 *out_count);
+    cypher_row_t *in_rows, uint32 in_count, cypher_row_t *out_rows, uint32 cap, uint32 *out_count, bool32 allow_seed);
 
 static cypher_slot_t *cypher_find_slot(cypher_row_t *row, const char *name)
 {
@@ -103,6 +106,51 @@ static status_t cypher_put_slot(cypher_row_t *row, const cypher_slot_t *slot)
     return OG_SUCCESS;
 }
 
+static cypher_row_t *cypher_row_heap(const cypher_row_t *src)
+{
+    cypher_row_t *row = (cypher_row_t *)malloc(sizeof(cypher_row_t));
+    if (row == NULL) {
+        return NULL;
+    }
+    if (src != NULL) {
+        *row = *src;
+    } else {
+        memset(row, 0, sizeof(*row));
+    }
+    return row;
+}
+
+static __thread cypher_query_t *g_cypher_lists = NULL;
+static __thread const cypher_val_t *g_cypher_agg = NULL;
+static __thread uint32 g_cypher_agg_n = 0;
+
+static const char *cypher_val_chars(const cypher_val_t *val)
+{
+    if (val == NULL) {
+        return "";
+    }
+    return val->heap != NULL ? val->heap : val->text;
+}
+
+static void cypher_own_list(char *buf)
+{
+    cypher_query_t *query = g_cypher_lists;
+    char **grown;
+    if (query == NULL || buf == NULL) {
+        return;
+    }
+    if (query->list_buf_count == query->list_buf_cap) {
+        uint32 cap = query->list_buf_cap == 0 ? 16 : query->list_buf_cap * 2;
+        grown = (char **)realloc(query->list_bufs, sizeof(char *) * cap);
+        if (grown == NULL) {
+            return;
+        }
+        query->list_bufs = grown;
+        query->list_buf_cap = cap;
+    }
+    query->list_bufs[query->list_buf_count++] = buf;
+}
+
 static void cypher_val_null(cypher_val_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -124,7 +172,7 @@ static void cypher_print_val(const cypher_val_t *val, char *out, uint32 cap)
         out[0] = '\0';
         return;
     }
-    snprintf(out, cap, "%s", val->text);
+    snprintf(out, cap, "%s", cypher_val_chars(val));
 }
 
 static int cypher_number(const char *text, double *out)
@@ -224,7 +272,7 @@ static status_t cypher_read_prop(knl_session_t *session, cypher_query_t *query, 
     bool32 is_null = OG_TRUE;
 
     cypher_val_null(out);
-    if (slot == NULL) {
+    if (slot == NULL || slot->kind == 5) {
         return OG_SUCCESS;
     }
     if (slot->kind == 4) {
@@ -257,8 +305,26 @@ static status_t cypher_read_prop(knl_session_t *session, cypher_query_t *query, 
     rowid.file = view.prop_file;
     rowid.page = view.prop_page;
     rowid.slot = view.prop_slot;
-    OG_RETURN_IFERR(graph_query_vertex_prop(session, query->schema, slot->property_table_id, rowid, prop,
-        query->query_scn, out->text, sizeof(out->text), &is_null));
+    {
+        uint32 table_id = slot->property_table_id;
+        uint32 type_id = 0;
+        bool32 type_found = OG_FALSE;
+        graph_vertex_type_ref_t type_ref;
+        OG_RETURN_IFERR(graph_dc_open(session));
+        if (graph_dc_type_of_label_set(session, query->graph_id, view.label_set_id, &type_found, &type_id) !=
+                OG_SUCCESS ||
+            (type_found && (graph_dc_find_vertex_type_id(session, query->graph_id, type_id, &type_found, &type_ref) !=
+                OG_SUCCESS || !type_found))) {
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+        if (type_found) {
+            table_id = type_ref.property_table_id;
+        }
+        graph_dc_close(session);
+        OG_RETURN_IFERR(graph_query_vertex_prop(session, query->schema, table_id, rowid, prop, query->query_scn,
+            out->text, sizeof(out->text), &is_null));
+    }
     out->is_null = is_null ? 1 : 0;
     out->kind = is_null ? CYPHER_VAL_NULL : CYPHER_VAL_SCALAR;
     if (!is_null && cypher_multivalue_prop(prop)) {
@@ -351,26 +417,54 @@ static void cypher_list_item(const char *text, uint32 index, char *out, uint32 c
 static void cypher_list_append(cypher_val_t *list, const cypher_val_t *item)
 {
     char piece[CYPHER_TEXT];
+    const char *cur;
+    size_t need;
+    char *grown;
     list->kind = CYPHER_VAL_LIST;
     list->is_null = 0;
-    if (list->text[0] == '\0') {
+    if (cypher_val_chars(list)[0] == '\0') {
         snprintf(list->text, sizeof(list->text), "[]");
+        list->heap = NULL;
     }
     cypher_print_val(item, piece, sizeof(piece));
     if (item->is_null) {
         snprintf(piece, sizeof(piece), "null");
     }
-    if (strcmp(list->text, "[]") == 0) {
-        snprintf(list->text, sizeof(list->text), "[%s]", piece);
-    } else {
-        size_t len = strlen(list->text);
-        if (len > 0 && list->text[len - 1] == ']') {
-            list->text[len - 1] = '\0';
+    cur = cypher_val_chars(list);
+    need = strlen(cur) + strlen(piece) + 4;
+    if (need < CYPHER_TEXT && list->heap == NULL) {
+        if (strcmp(list->text, "[]") == 0) {
+            snprintf(list->text, sizeof(list->text), "[%s]", piece);
+        } else {
+            size_t len = strlen(list->text);
+            if (len > 0 && list->text[len - 1] == ']') {
+                list->text[len - 1] = '\0';
+            }
+            strncat(list->text, ", ", sizeof(list->text) - strlen(list->text) - 1);
+            strncat(list->text, piece, sizeof(list->text) - strlen(list->text) - 1);
+            strncat(list->text, "]", sizeof(list->text) - strlen(list->text) - 1);
         }
-        strncat(list->text, ", ", sizeof(list->text) - strlen(list->text) - 1);
-        strncat(list->text, piece, sizeof(list->text) - strlen(list->text) - 1);
-        strncat(list->text, "]", sizeof(list->text) - strlen(list->text) - 1);
+        return;
     }
+    grown = (char *)malloc(need);
+    if (grown == NULL) {
+        return;
+    }
+    if (strcmp(cur, "[]") == 0) {
+        snprintf(grown, need, "[%s]", piece);
+    } else {
+        size_t len = strlen(cur);
+        snprintf(grown, need, "%s", cur);
+        if (len > 0 && grown[len - 1] == ']') {
+            grown[len - 1] = '\0';
+        }
+        strncat(grown, ", ", need - strlen(grown) - 1);
+        strncat(grown, piece, need - strlen(grown) - 1);
+        strncat(grown, "]", need - strlen(grown) - 1);
+    }
+    cypher_own_list(grown);
+    list->heap = grown;
+    snprintf(list->text, sizeof(list->text), "%s", grown);
 }
 
 static status_t cypher_slot_from_val(cypher_slot_t *slot, const char *name, const cypher_val_t *val)
@@ -401,6 +495,10 @@ static status_t cypher_slot_from_val(cypher_slot_t *slot, const char *name, cons
 static void cypher_val_from_slot(const cypher_slot_t *slot, cypher_val_t *out)
 {
     memset(out, 0, sizeof(*out));
+    if (slot->kind == 5) {
+        cypher_val_null(out);
+        return;
+    }
     if (slot->kind == 4) {
         *out = slot->val;
         return;
@@ -419,10 +517,62 @@ static void cypher_val_from_slot(const cypher_slot_t *slot, cypher_val_t *out)
         snprintf(out->text, sizeof(out->text), "%llu", (unsigned long long)slot->vid);
     } else if (slot->kind == 2) {
         out->kind = CYPHER_VAL_REL;
-        snprintf(out->text, sizeof(out->text), "%llu", (unsigned long long)slot->eid);
+        snprintf(out->text, sizeof(out->text), "R:%llu", (unsigned long long)slot->eid);
     } else {
+        uint8 h;
+        size_t used;
         out->kind = CYPHER_VAL_PATH;
-        snprintf(out->text, sizeof(out->text), "%u", (uint32)slot->hops);
+        used = (size_t)snprintf(out->text, sizeof(out->text), "P%u", (uint32)slot->hops);
+        for (h = 0; h <= slot->hops && used + 1 < sizeof(out->text); h++) {
+            used += (size_t)snprintf(out->text + used, sizeof(out->text) - used, "/%llu",
+                (unsigned long long)slot->vids[h]);
+        }
+        for (h = 0; h < slot->hops && used + 1 < sizeof(out->text); h++) {
+            used += (size_t)snprintf(out->text + used, sizeof(out->text) - used, "/%llu",
+                (unsigned long long)slot->edges[h]);
+        }
+    }
+}
+
+static void cypher_restore_list_item(const char *piece, cypher_val_t *item)
+{
+    cypher_val_text(item, piece);
+    if (piece == NULL || piece[0] == '\0') {
+        return;
+    }
+    if (piece[0] == 'R' && piece[1] == ':') {
+        item->kind = CYPHER_VAL_REL;
+        item->eid = (graph_eid_t)strtoull(piece + 2, NULL, 10);
+        return;
+    }
+    if (piece[0] == 'P' && strchr(piece, '/') != NULL) {
+        char copy[CYPHER_TEXT];
+        char *save = NULL;
+        char *tok;
+        uint32 nvid = 0;
+        uint32 neid = 0;
+        snprintf(copy, sizeof(copy), "%s", piece);
+        tok = strtok_r(copy, "/", &save);
+        if (tok == NULL) {
+            return;
+        }
+        item->kind = CYPHER_VAL_PATH;
+        item->hops = (uint8)strtoul(tok + 1, NULL, 10);
+        while ((tok = strtok_r(NULL, "/", &save)) != NULL) {
+            if (nvid <= item->hops) {
+                item->vids[nvid++] = (graph_vid_t)strtoull(tok, NULL, 10);
+            } else if (neid < item->hops) {
+                item->edges[neid++] = (graph_eid_t)strtoull(tok, NULL, 10);
+            }
+        }
+        if (nvid > 0) {
+            item->vid = item->vids[nvid - 1];
+        }
+        return;
+    }
+    if (strspn(piece, "0123456789") == strlen(piece)) {
+        item->kind = CYPHER_VAL_NODE;
+        item->vid = (graph_vid_t)strtoull(piece, NULL, 10);
     }
 }
 
@@ -468,19 +618,25 @@ static status_t cypher_eval_all(knl_session_t *session, cypher_query_t *query, c
             cypher_list_append(&list, &rel);
         }
     }
-    n = cypher_list_count(list.text);
+    n = cypher_list_count(cypher_val_chars(&list));
     for (i = 0; i < n; i++) {
-        cypher_row_t copy = *row;
+        cypher_row_t *copy = cypher_row_heap(row);
         cypher_slot_t elem;
         cypher_val_t item;
         cypher_val_t pred;
         char piece[CYPHER_TEXT];
-        cypher_list_item(list.text, i, piece, sizeof(piece));
+        if (copy == NULL) {
+            return OG_ERROR;
+        }
+        cypher_list_item(cypher_val_chars(&list), i, piece, sizeof(piece));
         memset(&item, 0, sizeof(item));
         item.kind = CYPHER_VAL_REL;
         item.eid = (graph_eid_t)strtoull(piece, NULL, 10);
         snprintf(item.text, sizeof(item.text), "%s", piece);
-        OG_RETURN_IFERR(cypher_slot_from_val(&elem, expr->prop, &item));
+        if (cypher_slot_from_val(&elem, expr->prop, &item) != OG_SUCCESS) {
+            free(copy);
+            return OG_ERROR;
+        }
         elem.kind = 2;
         elem.eid = item.eid;
         if (expr->var[0] != '\0') {
@@ -489,8 +645,12 @@ static status_t cypher_eval_all(knl_session_t *session, cypher_query_t *query, c
                 elem.edge_type_id = path->edge_type_id;
             }
         }
-        OG_RETURN_IFERR(cypher_put_slot(&copy, &elem));
-        OG_RETURN_IFERR(cypher_eval(session, query, &copy, expr->arg, &pred));
+        if (cypher_put_slot(copy, &elem) != OG_SUCCESS ||
+            cypher_eval(session, query, copy, expr->arg, &pred) != OG_SUCCESS) {
+            free(copy);
+            return OG_ERROR;
+        }
+        free(copy);
         if (!cypher_true(&pred)) {
             cypher_val_text(out, "0");
             return OG_SUCCESS;
@@ -573,6 +733,12 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
                         memcpy(out->text, hit, len);
                         out->text[len] = '\0';
                     }
+                    {
+                        uint32 tlen = (uint32)strlen(out->text);
+                        if (tlen > 0 && out->text[tlen - 1] == '}') {
+                            out->text[tlen - 1] = '\0';
+                        }
+                    }
                     if (strncmp(out->text, "N:", 2) == 0) {
                         out->kind = CYPHER_VAL_NODE;
                         out->vid = (graph_vid_t)strtoull(out->text + 2, NULL, 10);
@@ -600,15 +766,24 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
             return OG_SUCCESS;
         }
         if (left.kind == CYPHER_VAL_NODE) {
-            cypher_row_t copy = *row;
+            cypher_row_t *copy = cypher_row_heap(row);
             cypher_slot_t slot;
+            status_t rc;
+            if (copy == NULL) {
+                return OG_ERROR;
+            }
             memset(&slot, 0, sizeof(slot));
             snprintf(slot.name, sizeof(slot.name), "_f");
             slot.kind = 1;
             slot.vid = left.vid;
             slot.property_table_id = left.property_table_id;
-            OG_RETURN_IFERR(cypher_put_slot(&copy, &slot));
-            return cypher_read_prop(session, query, &copy, "_f", node->prop, out);
+            if (cypher_put_slot(copy, &slot) != OG_SUCCESS) {
+                free(copy);
+                return OG_ERROR;
+            }
+            rc = cypher_read_prop(session, query, copy, "_f", node->prop, out);
+            free(copy);
+            return rc;
         }
         {
             char key[CYPHER_NAME + 2];
@@ -628,14 +803,15 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
                     *end = '\0';
                 }
             }
+            {
+                uint32 tlen = (uint32)strlen(out->text);
+                if (tlen > 0 && out->text[tlen - 1] == '}') {
+                    out->text[tlen - 1] = '\0';
+                }
+            }
             if (strncmp(out->text, "N:", 2) == 0) {
-                cypher_row_t copy = *row;
-                cypher_slot_t slot;
-                graph_vid_t vid = (graph_vid_t)strtoull(out->text + 2, NULL, 10);
-                /* latestLike.msg.id : nested node then property already consumed? */
-                (void)copy;
-                (void)slot;
-                (void)vid;
+                out->kind = CYPHER_VAL_NODE;
+                out->vid = (graph_vid_t)strtoull(out->text + 2, NULL, 10);
             }
             return OG_SUCCESS;
         }
@@ -820,12 +996,12 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
         if (left.is_null || right.is_null) {
             return OG_SUCCESS;
         }
-        n = cypher_list_count(right.text);
+        n = cypher_list_count(cypher_val_chars(&right));
         cypher_val_text(out, "0");
         for (i = 0; i < n; i++) {
             char piece[CYPHER_TEXT];
             cypher_val_t item;
-            cypher_list_item(right.text, i, piece, sizeof(piece));
+            cypher_list_item(cypher_val_chars(&right), i, piece, sizeof(piece));
             cypher_val_text(&item, piece);
             if (piece[0] != '\0' && left.kind == CYPHER_VAL_NODE) {
                 if (left.vid == (graph_vid_t)strtoull(piece, NULL, 10) || strcmp(left.text, piece) == 0) {
@@ -860,7 +1036,7 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
             return OG_SUCCESS;
         }
         (void)cypher_number(right.text, &idx);
-        cypher_list_item(left.text, (uint32)idx, out->text, sizeof(out->text));
+        cypher_list_item(cypher_val_chars(&left), (uint32)idx, out->text, sizeof(out->text));
         out->is_null = out->text[0] == '\0';
         out->kind = out->is_null ? CYPHER_VAL_NULL : CYPHER_VAL_SCALAR;
         return OG_SUCCESS;
@@ -870,12 +1046,19 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
         if (left.is_null) {
             return OG_SUCCESS;
         }
-        cypher_list_item(left.text, 0, out->text, sizeof(out->text));
+        cypher_list_item(cypher_val_chars(&left), 0, out->text, sizeof(out->text));
         if (out->text[0] == '\0') {
             return OG_SUCCESS;
         }
         out->is_null = 0;
-        out->kind = (out->text[0] == '{') ? CYPHER_VAL_MAP : CYPHER_VAL_SCALAR;
+        if (out->text[0] == '{') {
+            out->kind = CYPHER_VAL_MAP;
+        } else if (strncmp(out->text, "N:", 2) == 0) {
+            out->kind = CYPHER_VAL_NODE;
+            out->vid = (graph_vid_t)strtoull(out->text + 2, NULL, 10);
+        } else {
+            out->kind = CYPHER_VAL_SCALAR;
+        }
         return OG_SUCCESS;
     }
     if (node->kind == CYPHER_EXPR_SIZE) {
@@ -885,7 +1068,7 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
         }
         out->is_null = 0;
         out->kind = CYPHER_VAL_SCALAR;
-        snprintf(out->text, sizeof(out->text), "%u", cypher_list_count(left.text));
+        snprintf(out->text, sizeof(out->text), "%u", cypher_list_count(cypher_val_chars(&left)));
         return OG_SUCCESS;
     }
     if (node->kind == CYPHER_EXPR_CASE) {
@@ -916,13 +1099,33 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
         }
         out->is_null = 0;
         out->kind = CYPHER_VAL_TIME;
-        snprintf(out->text, sizeof(out->text), "%s", left.text);
+        if (strlen(left.text) == 10 && left.text[4] == '-' && left.text[7] == '-') {
+            int year = atoi(left.text);
+            int month = atoi(left.text + 5);
+            int day = atoi(left.text + 8);
+            int era_year = year;
+            int era;
+            int yoe;
+            int doy;
+            int doe;
+            long long days;
+            /* Birthday is stored as UTC YYYY-MM-DD. datetime({epochMillis: ...}) needs epoch ms. */
+            era_year -= month <= 2;
+            era = (era_year >= 0 ? era_year : era_year - 399) / 400;
+            yoe = era_year - era * 400;
+            doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+            doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            days = (long long)era * 146097 + doe - 719468;
+            snprintf(out->text, sizeof(out->text), "%lld", days * 86400000LL);
+        } else {
+            snprintf(out->text, sizeof(out->text), "%s", left.text);
+        }
         return OG_SUCCESS;
     }
     if (node->kind == CYPHER_EXPR_MAP) {
         out->kind = CYPHER_VAL_MAP;
         out->is_null = 0;
-        out->text[0] = '\0';
+        snprintf(out->text, sizeof(out->text), "{");
         {
             char keys[CYPHER_TEXT];
             char *save = NULL;
@@ -948,6 +1151,7 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
                 key = strtok_r(NULL, "\x1f", &save);
             }
         }
+        strncat(out->text, "}", sizeof(out->text) - strlen(out->text) - 1);
         return OG_SUCCESS;
     }
     if (node->kind == CYPHER_EXPR_NODES || node->kind == CYPHER_EXPR_RELS) {
@@ -974,7 +1178,7 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
                 memset(&item, 0, sizeof(item));
                 item.kind = CYPHER_VAL_REL;
                 item.eid = left.edges[i];
-                snprintf(item.text, sizeof(item.text), "%llu", (unsigned long long)item.eid);
+                snprintf(item.text, sizeof(item.text), "R:%llu", (unsigned long long)item.eid);
                 cypher_list_append(out, &item);
             }
         }
@@ -989,6 +1193,17 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
         out->kind = CYPHER_VAL_NODE;
         if (left.kind == CYPHER_VAL_PATH) {
             out->vid = node->kind == CYPHER_EXPR_STARTNODE ? left.vids[0] : left.vids[left.hops];
+        } else if (left.kind == CYPHER_VAL_REL) {
+            graph_vid_t src = 0;
+            graph_vid_t dst = 0;
+            bool32 found = OG_FALSE;
+            OG_RETURN_IFERR(graph_query_edge_ends(session, query->graph_name, query->virtual_partitions, left.eid,
+                query->query_scn, &src, &dst, &found));
+            if (!found) {
+                cypher_val_null(out);
+                return OG_SUCCESS;
+            }
+            out->vid = node->kind == CYPHER_EXPR_STARTNODE ? src : dst;
         } else {
             out->vid = left.vid;
         }
@@ -1001,34 +1216,43 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
         out->kind = CYPHER_VAL_LIST;
         out->is_null = 0;
         snprintf(out->text, sizeof(out->text), "[]");
-        n = cypher_list_count(left.text);
+        n = cypher_list_count(cypher_val_chars(&left));
         for (i = 0; i < n; i++) {
-            cypher_row_t copy = *row;
+            cypher_row_t *copy = cypher_row_heap(row);
             cypher_slot_t elem;
             cypher_val_t item;
             cypher_val_t pred;
             cypher_val_t proj;
             char piece[CYPHER_TEXT];
-            cypher_list_item(left.text, i, piece, sizeof(piece));
-            cypher_val_text(&item, piece);
-            if (piece[0] != '\0' && strspn(piece, "0123456789") == strlen(piece)) {
-                item.kind = CYPHER_VAL_NODE;
-                item.vid = (graph_vid_t)strtoull(piece, NULL, 10);
+            if (copy == NULL) {
+                return OG_ERROR;
             }
-            OG_RETURN_IFERR(cypher_slot_from_val(&elem, node->var, &item));
-            OG_RETURN_IFERR(cypher_put_slot(&copy, &elem));
+            cypher_list_item(cypher_val_chars(&left), i, piece, sizeof(piece));
+            cypher_restore_list_item(piece, &item);
+            if (cypher_slot_from_val(&elem, node->var, &item) != OG_SUCCESS ||
+                cypher_put_slot(copy, &elem) != OG_SUCCESS) {
+                free(copy);
+                return OG_ERROR;
+            }
             if (node->arg >= 0) {
-                OG_RETURN_IFERR(cypher_eval(session, query, &copy, node->arg, &pred));
+                if (cypher_eval(session, query, copy, node->arg, &pred) != OG_SUCCESS) {
+                    free(copy);
+                    return OG_ERROR;
+                }
                 if (!cypher_true(&pred)) {
+                    free(copy);
                     continue;
                 }
             }
             if (node->right == -2) {
                 cypher_list_append(out, &item);
+            } else if (cypher_eval(session, query, copy, node->right, &proj) != OG_SUCCESS) {
+                free(copy);
+                return OG_ERROR;
             } else {
-                OG_RETURN_IFERR(cypher_eval(session, query, &copy, node->right, &proj));
                 cypher_list_append(out, &proj);
             }
+            free(copy);
         }
         return OG_SUCCESS;
     }
@@ -1037,53 +1261,67 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
         cypher_val_t acc;
         OG_RETURN_IFERR(cypher_eval(session, query, row, node->arg, &acc));
         OG_RETURN_IFERR(cypher_eval(session, query, row, node->left, &left));
-        n = cypher_list_count(left.text);
+        n = cypher_list_count(cypher_val_chars(&left));
         for (i = 0; i < n; i++) {
-            cypher_row_t copy = *row;
+            cypher_row_t *copy = cypher_row_heap(row);
             cypher_slot_t acc_slot;
             cypher_slot_t elem;
             cypher_val_t item;
             char piece[CYPHER_TEXT];
-            cypher_list_item(left.text, i, piece, sizeof(piece));
-            cypher_val_text(&item, piece);
-            OG_RETURN_IFERR(cypher_slot_from_val(&acc_slot, node->var, &acc));
-            OG_RETURN_IFERR(cypher_slot_from_val(&elem, node->prop, &item));
-            OG_RETURN_IFERR(cypher_put_slot(&copy, &acc_slot));
-            OG_RETURN_IFERR(cypher_put_slot(&copy, &elem));
-            OG_RETURN_IFERR(cypher_eval(session, query, &copy, node->right, &acc));
+            if (copy == NULL) {
+                return OG_ERROR;
+            }
+            cypher_list_item(cypher_val_chars(&left), i, piece, sizeof(piece));
+            cypher_restore_list_item(piece, &item);
+            if (cypher_slot_from_val(&acc_slot, node->var, &acc) != OG_SUCCESS ||
+                cypher_slot_from_val(&elem, node->prop, &item) != OG_SUCCESS ||
+                cypher_put_slot(copy, &acc_slot) != OG_SUCCESS || cypher_put_slot(copy, &elem) != OG_SUCCESS ||
+                cypher_eval(session, query, copy, node->right, &acc) != OG_SUCCESS) {
+                free(copy);
+                return OG_ERROR;
+            }
+            free(copy);
         }
         *out = acc;
         return OG_SUCCESS;
     }
     if (node->kind == CYPHER_EXPR_PATTERN) {
         cypher_row_t *tmp = (cypher_row_t *)calloc(64, sizeof(cypher_row_t));
-        cypher_row_t in = *row;
+        cypher_row_t *in = cypher_row_heap(row);
         uint32 got = 0;
-        if (tmp == NULL) {
+        if (tmp == NULL || in == NULL) {
+            free(tmp);
+            free(in);
             return OG_ERROR;
         }
-        if (cypher_match_pattern(session, query, &query->patterns[node->pattern_index], &in, 1, tmp, 64, &got) !=
-            OG_SUCCESS) {
+        if (cypher_match_pattern(session, query, &query->patterns[node->pattern_index], in, 1, tmp, 64, &got,
+                OG_FALSE) != OG_SUCCESS) {
             free(tmp);
+            free(in);
             return OG_ERROR;
         }
         free(tmp);
+        free(in);
         cypher_val_text(out, got > 0 ? "1" : "0");
         return OG_SUCCESS;
     }
     if (node->kind == CYPHER_EXPR_PATCOMP) {
-        cypher_row_t *tmp = (cypher_row_t *)calloc(256, sizeof(cypher_row_t));
-        cypher_row_t in = *row;
+        cypher_row_t *tmp = (cypher_row_t *)calloc(20000, sizeof(cypher_row_t));
+        cypher_row_t *in = cypher_row_heap(row);
         uint32 got = 0;
         uint32 r;
-        if (tmp == NULL) {
-            return OG_ERROR;
-        }
-        if (cypher_match_pattern(session, query, &query->patterns[node->pattern_index], &in, 1, tmp, 256, &got) !=
-            OG_SUCCESS) {
+        if (tmp == NULL || in == NULL) {
             free(tmp);
+            free(in);
             return OG_ERROR;
         }
+        if (cypher_match_pattern(session, query, &query->patterns[node->pattern_index], in, 1, tmp, 20000, &got,
+                OG_FALSE) != OG_SUCCESS) {
+            free(tmp);
+            free(in);
+            return OG_ERROR;
+        }
+        free(in);
         out->kind = CYPHER_VAL_LIST;
         out->is_null = 0;
         snprintf(out->text, sizeof(out->text), "[]");
@@ -1112,6 +1350,10 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
         return cypher_eval_all(session, query, row, node, out);
     }
     if (node->kind == CYPHER_EXPR_AGGR || node->kind == CYPHER_EXPR_COLLECT) {
+        if (g_cypher_agg != NULL && (uint32)expr < g_cypher_agg_n) {
+            *out = g_cypher_agg[expr];
+            return OG_SUCCESS;
+        }
         OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "aggregate");
         return OG_ERROR;
     }
@@ -1120,7 +1362,7 @@ static status_t cypher_eval(knl_session_t *session, cypher_query_t *query, cyphe
 }
 
 static status_t cypher_node_ok(knl_session_t *session, cypher_query_t *query, const cypher_node_t *node,
-    graph_vid_t vid, uint32 type_id, bool32 *ok)
+    graph_vid_t vid, uint32 type_id, const cypher_row_t *ctx, bool32 *ok)
 {
     graph_vertex_view_t view;
     uint32 i;
@@ -1131,11 +1373,13 @@ static status_t cypher_node_ok(knl_session_t *session, cypher_query_t *query, co
         return OG_SUCCESS;
     }
     for (i = 0; i < node->prop_count; i++) {
-        cypher_row_t row;
+        cypher_row_t *row = cypher_row_heap(ctx);
         cypher_slot_t slot;
         cypher_val_t got;
         char expect[CYPHER_TEXT];
-        memset(&row, 0, sizeof(row));
+        if (row == NULL) {
+            return OG_ERROR;
+        }
         memset(&slot, 0, sizeof(slot));
         snprintf(slot.name, sizeof(slot.name), "%s", node->var[0] ? node->var : "_n");
         slot.kind = 1;
@@ -1143,21 +1387,30 @@ static status_t cypher_node_ok(knl_session_t *session, cypher_query_t *query, co
         slot.property_table_id = node->property_table_id;
         if (slot.property_table_id == 0 && type_id != 0) {
             graph_vertex_type_ref_t ref;
-            OG_RETURN_IFERR(cypher_type_of(session, query, type_id, &ref));
+            if (cypher_type_of(session, query, type_id, &ref) != OG_SUCCESS) {
+                free(row);
+                return OG_ERROR;
+            }
             slot.property_table_id = ref.property_table_id;
         }
-        row.slots[0] = slot;
-        row.slot_count = 1;
-        OG_RETURN_IFERR(cypher_read_prop(session, query, &row, slot.name, node->prop_name[i], &got));
+        if (cypher_put_slot(row, &slot) != OG_SUCCESS ||
+            cypher_read_prop(session, query, row, slot.name, node->prop_name[i], &got) != OG_SUCCESS) {
+            free(row);
+            return OG_ERROR;
+        }
         if (node->prop_is_param[i]) {
             if (graph_bind_get(session->id, node->prop_value[i], expect, sizeof(expect)) != OG_SUCCESS) {
+                free(row);
                 return OG_ERROR;
             }
         } else if (node->prop_value[i][0] != '\0') {
             snprintf(expect, sizeof(expect), "%s", node->prop_value[i]);
         } else if (node->prop_expr[i] >= 0) {
             cypher_val_t ev;
-            OG_RETURN_IFERR(cypher_eval(session, query, &row, node->prop_expr[i], &ev));
+            if (cypher_eval(session, query, row, node->prop_expr[i], &ev) != OG_SUCCESS) {
+                free(row);
+                return OG_ERROR;
+            }
             snprintf(expect, sizeof(expect), "%s", ev.text);
         } else {
             expect[0] = '\0';
@@ -1166,45 +1419,61 @@ static status_t cypher_node_ok(knl_session_t *session, cypher_query_t *query, co
             double a = 0;
             double b = 0;
             if (got.is_null || !cypher_number(got.text, &a) || !cypher_number(expect, &b) || a != b) {
+                free(row);
                 return OG_SUCCESS;
             }
         }
+        free(row);
     }
     *ok = OG_TRUE;
     return OG_SUCCESS;
 }
 
 static status_t cypher_seed_node(knl_session_t *session, cypher_query_t *query, const cypher_node_t *node,
-    cypher_row_t *rows, uint32 cap, uint32 *count)
+    const cypher_row_t *ctx, cypher_row_t *rows, uint32 cap, uint32 *count)
 {
     uint32 i;
     const char *id_value = NULL;
     uint8 id_param = 0;
+    int32 id_expr = -1;
 
     *count = 0;
     for (i = 0; i < node->prop_count; i++) {
         if (strcasecmp(node->prop_name[i], "id") == 0 || strcasecmp(node->prop_name[i], "external_id") == 0) {
             id_value = node->prop_value[i];
             id_param = node->prop_is_param[i];
+            id_expr = node->prop_expr[i];
             break;
         }
     }
-    if (id_value != NULL && node->namespace_id != 0) {
+    if ((id_value != NULL || id_expr >= 0) && node->namespace_id != 0) {
         char key[CYPHER_TEXT];
         graph_vid_t vid = 0;
         bool32 found = OG_FALSE;
         bool32 ok = OG_FALSE;
         if (id_param) {
             OG_RETURN_IFERR(graph_bind_get(session->id, id_value, key, sizeof(key)));
-        } else {
+        } else if (id_value != NULL && id_value[0] != '\0') {
             snprintf(key, sizeof(key), "%s", id_value);
+        } else if (id_expr >= 0) {
+            cypher_row_t empty;
+            cypher_val_t ev;
+            if (ctx != NULL) {
+                empty = *ctx;
+            } else {
+                memset(&empty, 0, sizeof(empty));
+            }
+            OG_RETURN_IFERR(cypher_eval(session, query, &empty, id_expr, &ev));
+            snprintf(key, sizeof(key), "%s", ev.is_null ? "" : ev.text);
+        } else {
+            key[0] = '\0';
         }
         OG_RETURN_IFERR(graph_idmap_lookup(session, query->graph_name, node->namespace_id, key, query->schema, &vid,
             &found, query->query_scn));
         if (!found) {
             return OG_SUCCESS;
         }
-        OG_RETURN_IFERR(cypher_node_ok(session, query, node, vid, node->vertex_type_id, &ok));
+        OG_RETURN_IFERR(cypher_node_ok(session, query, node, vid, node->vertex_type_id, ctx, &ok));
         if (!ok) {
             return OG_SUCCESS;
         }
@@ -1228,10 +1497,7 @@ static status_t cypher_seed_node(knl_session_t *session, cypher_query_t *query, 
         *count = 1;
         return OG_SUCCESS;
     }
-    if (node->label_count == 0 && node->var[0] != '\0') {
-        return OG_SUCCESS;
-    }
-    if (node->label_count == 0) {
+    if (node->label_count == 0 && node->prop_count > 0) {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "label or id expected");
         return OG_ERROR;
     }
@@ -1242,14 +1508,45 @@ static status_t cypher_seed_node(knl_session_t *session, cypher_query_t *query, 
             OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)sizeof(graph_vid_t) * 200000, "label scan");
             return OG_ERROR;
         }
-        if (graph_query_label_scan(session, query->schema, query->graph_id, node->label_id[0], query->query_scn, vids,
-                200000, &n) != OG_SUCCESS) {
+        if (node->label_count == 0) {
+            uint32 next_id = 1;
+            uint32 type_id;
+            OG_RETURN_IFERR(graph_dc_open(session));
+            if (graph_dc_next_id(session, SYS_GRAPH_VERTEX_TYPE_ID, SYS_GRAPH_VERTEX_TYPE_COL_VERTEX_TYPE_ID, OG_TRUE,
+                    query->graph_id, &next_id) != OG_SUCCESS) {
+                graph_dc_close(session);
+                free(vids);
+                return OG_ERROR;
+            }
+            for (type_id = 1; type_id < next_id; type_id++) {
+                graph_vertex_type_ref_t ref;
+                bool32 found = OG_FALSE;
+                uint32 got = 0;
+                if (graph_dc_find_vertex_type_id(session, query->graph_id, type_id, &found, &ref) != OG_SUCCESS) {
+                    graph_dc_close(session);
+                    free(vids);
+                    return OG_ERROR;
+                }
+                if (!found) {
+                    continue;
+                }
+                if (graph_query_label_scan(session, query->schema, query->graph_id, ref.label_id, query->query_scn,
+                        vids + n, 200000 - n, &got) != OG_SUCCESS) {
+                    graph_dc_close(session);
+                    free(vids);
+                    return OG_ERROR;
+                }
+                n += got;
+            }
+            graph_dc_close(session);
+        } else if (graph_query_label_scan(session, query->schema, query->graph_id, node->label_id[0], query->query_scn,
+                vids, 200000, &n) != OG_SUCCESS) {
             free(vids);
             return OG_ERROR;
         }
         for (i = 0; i < n; i++) {
             bool32 ok = OG_FALSE;
-            if (cypher_node_ok(session, query, node, vids[i], node->vertex_type_id, &ok) != OG_SUCCESS) {
+            if (cypher_node_ok(session, query, node, vids[i], node->vertex_type_id, ctx, &ok) != OG_SUCCESS) {
                 free(vids);
                 return OG_ERROR;
             }
@@ -1303,6 +1600,52 @@ static void cypher_fill_expand(cypher_query_t *query, const cypher_rel_t *rel, g
     memcpy(req->schema_layout_ids, rel->schema_layout_ids, sizeof(req->schema_layout_ids));
 }
 
+static status_t cypher_node_id_vid(knl_session_t *session, cypher_query_t *query, const cypher_node_t *node,
+    const cypher_row_t *ctx, graph_vid_t *vid, bool32 *found)
+{
+    uint32 i;
+    const char *id_value = NULL;
+    uint8 id_param = 0;
+    int32 id_expr = -1;
+    char key[CYPHER_TEXT];
+
+    *found = OG_FALSE;
+    *vid = 0;
+    if (node->namespace_id == 0) {
+        return OG_SUCCESS;
+    }
+    for (i = 0; i < node->prop_count; i++) {
+        if (strcasecmp(node->prop_name[i], "id") == 0 || strcasecmp(node->prop_name[i], "external_id") == 0) {
+            id_value = node->prop_value[i];
+            id_param = node->prop_is_param[i];
+            id_expr = node->prop_expr[i];
+            break;
+        }
+    }
+    if (id_value == NULL && id_expr < 0) {
+        return OG_SUCCESS;
+    }
+    if (id_param) {
+        OG_RETURN_IFERR(graph_bind_get(session->id, id_value, key, sizeof(key)));
+    } else if (id_value != NULL && id_value[0] != '\0') {
+        snprintf(key, sizeof(key), "%s", id_value);
+    } else {
+        cypher_val_t ev;
+        cypher_row_t *row = cypher_row_heap(ctx);
+        if (row == NULL) {
+            return OG_ERROR;
+        }
+        if (cypher_eval(session, query, row, id_expr, &ev) != OG_SUCCESS) {
+            free(row);
+            return OG_ERROR;
+        }
+        free(row);
+        snprintf(key, sizeof(key), "%s", ev.is_null ? "" : ev.text);
+    }
+    return graph_idmap_lookup(session, query->graph_name, node->namespace_id, key, query->schema, vid, found,
+        query->query_scn);
+}
+
 static status_t cypher_expand_row(knl_session_t *session, cypher_query_t *query, const cypher_pattern_t *pattern,
     const cypher_row_t *base, uint32 rel_index, cypher_row_t *out, uint32 cap, uint32 *count)
 {
@@ -1313,12 +1656,16 @@ static status_t cypher_expand_row(knl_session_t *session, cypher_query_t *query,
     graph_expand_hit_t *hits = NULL;
     uint32 hit_count = 0;
     uint32 i;
-    cypher_row_t local = *base;
+    cypher_row_t *local = cypher_row_heap(base);
+    cypher_row_t *row = NULL;
     cypher_slot_t anon;
 
     *count = 0;
+    if (local == NULL) {
+        return OG_ERROR;
+    }
     if (pattern->nodes[rel_index].var[0] != '\0') {
-        start = cypher_find_slot(&local, pattern->nodes[rel_index].var);
+        start = cypher_find_slot(local, pattern->nodes[rel_index].var);
     }
     if (start == NULL && base->cursor_set) {
         memset(&anon, 0, sizeof(anon));
@@ -1328,51 +1675,85 @@ static status_t cypher_expand_row(knl_session_t *session, cypher_query_t *query,
         anon.property_table_id = base->cursor_table;
         start = &anon;
     }
-    if (start == NULL && local.slot_count > 0) {
-        start = &local.slots[local.slot_count - 1];
+    if (start == NULL && local->slot_count > 0) {
+        start = &local->slots[local->slot_count - 1];
+    }
+    if (start != NULL && start->kind == 5) {
+        free(local);
+        *count = 0;
+        return OG_SUCCESS;
     }
     if (start == NULL) {
+        free(local);
         OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "expand start");
         return OG_ERROR;
     }
     hits = (graph_expand_hit_t *)malloc(sizeof(graph_expand_hit_t) * 20000);
     if (hits == NULL) {
+        free(local);
         OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)sizeof(graph_expand_hit_t) * 20000, "expand");
         return OG_ERROR;
     }
     cypher_fill_expand(query, rel, start->vid, &req);
     if (pattern->shortest != CYPHER_SHORT_NONE && rel_index == 0) {
-        cypher_slot_t *end = next->var[0] ? cypher_find_slot(&local, next->var) : NULL;
-        if (end != NULL) {
+        cypher_slot_t *end = next->var[0] ? cypher_find_slot(local, next->var) : NULL;
+        bool32 target_missing = OG_FALSE;
+        if (end != NULL && end->kind == 5) {
+            target_missing = OG_TRUE;
+        } else if (end != NULL) {
             req.has_target = 1;
             req.target = end->vid;
-        } else if (next->prop_count > 0) {
-            /* target resolved by matching after expand */
+        } else {
+            graph_vid_t target = 0;
+            bool32 found = OG_FALSE;
+            if (cypher_node_id_vid(session, query, next, base, &target, &found) != OG_SUCCESS) {
+                free(hits);
+                free(local);
+                return OG_ERROR;
+            }
+            if (found) {
+                req.has_target = 1;
+                req.target = target;
+            } else if (next->namespace_id != 0 && next->prop_count > 0) {
+                /* The named endpoint is absent, so the shortest path is empty. */
+                target_missing = OG_TRUE;
+            }
         }
         if (req.has_target) {
             if (graph_shortest_path(session, &req, pattern->shortest == CYPHER_SHORT_ALL, hits, 20000, &hit_count) !=
                 OG_SUCCESS) {
                 free(hits);
+                free(local);
                 return OG_ERROR;
             }
-        } else if (graph_expand(session, &req, hits, 20000, &hit_count) != OG_SUCCESS) {
+        } else if (!target_missing && graph_expand(session, &req, hits, 20000, &hit_count) != OG_SUCCESS) {
             free(hits);
+            free(local);
             return OG_ERROR;
         }
     } else if (graph_expand(session, &req, hits, 20000, &hit_count) != OG_SUCCESS) {
         free(hits);
+        free(local);
+        return OG_ERROR;
+    }
+    row = cypher_row_heap(NULL);
+    if (row == NULL) {
+        free(hits);
+        free(local);
         return OG_ERROR;
     }
     for (i = 0; i < hit_count; i++) {
         bool32 ok = OG_FALSE;
         uint32 type_id = next->vertex_type_id ? next->vertex_type_id : rel->dst_type_id;
-        cypher_row_t row = *base;
         graph_vertex_type_ref_t type_ref;
-        row.cursor_vid = hits[i].vid;
-        row.cursor_type = type_id;
-        row.cursor_set = 1;
-        if (cypher_node_ok(session, query, next, hits[i].vid, type_id, &ok) != OG_SUCCESS) {
+        *row = *base;
+        row->cursor_vid = hits[i].vid;
+        row->cursor_type = type_id;
+        row->cursor_set = 1;
+        if (cypher_node_ok(session, query, next, hits[i].vid, type_id, base, &ok) != OG_SUCCESS) {
+            free(row);
             free(hits);
+            free(local);
             return OG_ERROR;
         }
         if (!ok) {
@@ -1380,7 +1761,7 @@ static status_t cypher_expand_row(knl_session_t *session, cypher_query_t *query,
         }
         if (next->var[0] != '\0') {
             cypher_slot_t slot;
-            cypher_slot_t *bound = cypher_find_slot(&row, next->var);
+            cypher_slot_t *bound = cypher_find_slot(row, next->var);
             if (bound != NULL && bound->vid != hits[i].vid) {
                 continue;
             }
@@ -1390,14 +1771,16 @@ static status_t cypher_expand_row(knl_session_t *session, cypher_query_t *query,
             slot.vid = hits[i].vid;
             slot.type_id = type_id;
             if (type_id != 0 && cypher_type_of(session, query, type_id, &type_ref) != OG_SUCCESS) {
+                free(row);
                 free(hits);
+                free(local);
                 return OG_ERROR;
             }
             slot.property_table_id = next->property_table_id ? next->property_table_id :
                 (type_id != 0 ? type_ref.property_table_id : 0);
             snprintf(slot.type_name, sizeof(slot.type_name), "%s", next->type_name);
-            row.cursor_table = slot.property_table_id;
-            if (cypher_put_slot(&row, &slot) != OG_SUCCESS) {
+            row->cursor_table = slot.property_table_id;
+            if (cypher_put_slot(row, &slot) != OG_SUCCESS) {
                 continue;
             }
         }
@@ -1408,7 +1791,7 @@ static status_t cypher_expand_row(knl_session_t *session, cypher_query_t *query,
             edge.kind = 2;
             edge.eid = hits[i].eid;
             edge.edge_type_id = rel->edge_type_id;
-            if (cypher_put_slot(&row, &edge) != OG_SUCCESS) {
+            if (cypher_put_slot(row, &edge) != OG_SUCCESS) {
                 continue;
             }
         }
@@ -1425,28 +1808,175 @@ static status_t cypher_expand_row(knl_session_t *session, cypher_query_t *query,
                 path.vids[0] = start->vid;
                 path.vids[hits[i].hops] = hits[i].vid;
             }
-            if (cypher_put_slot(&row, &path) != OG_SUCCESS) {
+            if (cypher_put_slot(row, &path) != OG_SUCCESS) {
                 continue;
             }
         }
         if (*count >= cap) {
+            free(row);
             free(hits);
+            free(local);
             OG_THROW_ERROR(ERR_INVALID_PARAMETER, "match capacity");
             return OG_ERROR;
         }
-        out[(*count)++] = row;
+        out[(*count)++] = *row;
     }
+    free(row);
     free(hits);
+    free(local);
+    return OG_SUCCESS;
+}
+
+static uint8 cypher_reverse_dir(uint8 dir)
+{
+    if (dir == 1) {
+        return 2;
+    }
+    if (dir == 2) {
+        return 1;
+    }
+    return dir;
+}
+
+/* Walk pattern->rels[rel_index] from nodes[rel_index + 1] back to nodes[rel_index]. */
+static status_t cypher_expand_back(knl_session_t *session, cypher_query_t *query, const cypher_pattern_t *pattern,
+    const cypher_row_t *base, uint32 rel_index, cypher_row_t *out, uint32 cap, uint32 *count)
+{
+    cypher_rel_t rel = pattern->rels[rel_index];
+    const cypher_node_t *next = &pattern->nodes[rel_index];
+    const cypher_node_t *from = &pattern->nodes[rel_index + 1];
+    cypher_slot_t *start = NULL;
+    graph_expand_req_t req;
+    graph_expand_hit_t *hits = NULL;
+    uint32 hit_count = 0;
+    uint32 i;
+    cypher_row_t *local = cypher_row_heap(base);
+    cypher_row_t *row = NULL;
+    cypher_slot_t anon;
+
+    *count = 0;
+    if (local == NULL) {
+        return OG_ERROR;
+    }
+    rel.dir = cypher_reverse_dir(rel.dir);
+    if (from->var[0] != '\0') {
+        start = cypher_find_slot(local, from->var);
+    }
+    if (start == NULL && base->cursor_set) {
+        memset(&anon, 0, sizeof(anon));
+        anon.kind = 1;
+        anon.vid = base->cursor_vid;
+        anon.type_id = base->cursor_type;
+        anon.property_table_id = base->cursor_table;
+        start = &anon;
+    }
+    if (start == NULL) {
+        free(local);
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "expand start");
+        return OG_ERROR;
+    }
+    hits = (graph_expand_hit_t *)malloc(sizeof(graph_expand_hit_t) * 20000);
+    if (hits == NULL) {
+        free(local);
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)sizeof(graph_expand_hit_t) * 20000, "expand");
+        return OG_ERROR;
+    }
+    cypher_fill_expand(query, &rel, start->vid, &req);
+    if (graph_expand(session, &req, hits, 20000, &hit_count) != OG_SUCCESS) {
+        free(hits);
+        free(local);
+        return OG_ERROR;
+    }
+    row = cypher_row_heap(NULL);
+    if (row == NULL) {
+        free(hits);
+        free(local);
+        return OG_ERROR;
+    }
+    for (i = 0; i < hit_count; i++) {
+        bool32 ok = OG_FALSE;
+        uint32 type_id = next->vertex_type_id;
+        if (type_id == 0) {
+            type_id = pattern->rels[rel_index].dir == 1 ? rel.src_type_id :
+                (pattern->rels[rel_index].dir == 2 ? rel.dst_type_id : 0);
+        }
+        graph_vertex_type_ref_t type_ref;
+        *row = *base;
+        row->cursor_vid = hits[i].vid;
+        row->cursor_type = type_id;
+        row->cursor_set = 1;
+        if (cypher_node_ok(session, query, next, hits[i].vid, type_id, base, &ok) != OG_SUCCESS) {
+            free(row);
+            free(hits);
+            free(local);
+            return OG_ERROR;
+        }
+        if (!ok) {
+            continue;
+        }
+        if (next->var[0] != '\0') {
+            cypher_slot_t slot;
+            cypher_slot_t *bound = cypher_find_slot(row, next->var);
+            if (bound != NULL && bound->vid != hits[i].vid) {
+                continue;
+            }
+            memset(&slot, 0, sizeof(slot));
+            snprintf(slot.name, sizeof(slot.name), "%s", next->var);
+            slot.kind = 1;
+            slot.vid = hits[i].vid;
+            slot.type_id = type_id;
+            if (type_id != 0 && cypher_type_of(session, query, type_id, &type_ref) != OG_SUCCESS) {
+                free(row);
+                free(hits);
+                free(local);
+                return OG_ERROR;
+            }
+            slot.property_table_id = next->property_table_id ? next->property_table_id :
+                (type_id != 0 ? type_ref.property_table_id : 0);
+            snprintf(slot.type_name, sizeof(slot.type_name), "%s", next->type_name);
+            row->cursor_table = slot.property_table_id;
+            if (cypher_put_slot(row, &slot) != OG_SUCCESS) {
+                continue;
+            }
+        }
+        if (rel.var[0] != '\0' && rel.max_hops == 1 && rel.min_hops == 1) {
+            cypher_slot_t edge;
+            memset(&edge, 0, sizeof(edge));
+            snprintf(edge.name, sizeof(edge.name), "%s", rel.var);
+            edge.kind = 2;
+            edge.eid = hits[i].eid;
+            edge.edge_type_id = rel.edge_type_id;
+            if (cypher_put_slot(row, &edge) != OG_SUCCESS) {
+                continue;
+            }
+        }
+        if (*count >= cap) {
+            free(row);
+            free(hits);
+            free(local);
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "match capacity");
+            return OG_ERROR;
+        }
+        out[(*count)++] = *row;
+    }
+    free(row);
+    free(hits);
+    free(local);
     return OG_SUCCESS;
 }
 
 static status_t cypher_match_pattern(knl_session_t *session, cypher_query_t *query, const cypher_pattern_t *pattern,
-    cypher_row_t *in_rows, uint32 in_count, cypher_row_t *out_rows, uint32 cap, uint32 *out_count)
+    cypher_row_t *in_rows, uint32 in_count, cypher_row_t *out_rows, uint32 cap, uint32 *out_count, bool32 allow_seed)
 {
     uint32 i;
     uint32 produced = 0;
 
     *out_count = 0;
+    /* Empty input seeds only the first pattern of a query that starts with MATCH.
+     * A later MATCH, or a later pattern in the same MATCH, keeps the empty result. */
+    if (in_count == 0 && !allow_seed) {
+        return OG_SUCCESS;
+    }
     if (in_count == 0) {
         cypher_row_t *seed = (cypher_row_t *)calloc(cap, sizeof(cypher_row_t));
         uint32 seed_count = 0;
@@ -1456,7 +1986,7 @@ static status_t cypher_match_pattern(knl_session_t *session, cypher_query_t *que
         if (pattern->nodes[0].var[0] != '\0') {
             /* unbound start */
         }
-        if (cypher_seed_node(session, query, &pattern->nodes[0], seed, cap, &seed_count) != OG_SUCCESS) {
+        if (cypher_seed_node(session, query, &pattern->nodes[0], NULL, seed, cap, &seed_count) != OG_SUCCESS) {
             free(seed);
             return OG_ERROR;
         }
@@ -1487,73 +2017,187 @@ static status_t cypher_match_pattern(knl_session_t *session, cypher_query_t *que
                 anon.type_id = in_rows[i].cursor_type;
                 bound = &anon;
             }
+            if (bound != NULL && bound->kind == 5) {
+                continue;
+            }
+            if (bound == NULL) {
+                uint32 anchor;
+                for (anchor = 1; anchor < pattern->node_count; anchor++) {
+                    cypher_slot_t *slot = pattern->nodes[anchor].var[0] != '\0' ?
+                        cypher_find_slot(&in_rows[i], pattern->nodes[anchor].var) : NULL;
+                    if (slot != NULL && slot->kind != 5) {
+                        bound = slot;
+                        break;
+                    }
+                }
+                if (bound != NULL) {
+                    bool32 ok = OG_FALSE;
+                    cypher_row_t *started = cypher_row_heap(&in_rows[i]);
+                    cypher_row_t *walk = NULL;
+                    cypher_row_t *walk_next = NULL;
+                    uint32 walk_count = 1;
+                    uint32 rel;
+                    uint32 w;
+                    if (started == NULL) {
+                        return OG_ERROR;
+                    }
+                    if (cypher_node_ok(session, query, &pattern->nodes[anchor], bound->vid, bound->type_id,
+                            &in_rows[i], &ok) != OG_SUCCESS) {
+                        free(started);
+                        return OG_ERROR;
+                    }
+                    if (!ok) {
+                        free(started);
+                        continue;
+                    }
+                    started->cursor_vid = bound->vid;
+                    started->cursor_type = bound->type_id;
+                    started->cursor_table = bound->property_table_id;
+                    started->cursor_set = 1;
+                    walk = (cypher_row_t *)calloc(20000, sizeof(cypher_row_t));
+                    walk_next = (cypher_row_t *)calloc(20000, sizeof(cypher_row_t));
+                    if (walk == NULL || walk_next == NULL) {
+                        free(started);
+                        free(walk);
+                        free(walk_next);
+                        return OG_ERROR;
+                    }
+                    walk[0] = *started;
+                    free(started);
+                    for (rel = anchor; rel > 0; rel--) {
+                        uint32 n = 0;
+                        for (w = 0; w < walk_count; w++) {
+                            uint32 got = 0;
+                            if (n >= 20000) {
+                                free(walk);
+                                free(walk_next);
+                                OG_THROW_ERROR(ERR_INVALID_PARAMETER, "match capacity");
+                                return OG_ERROR;
+                            }
+                            if (cypher_expand_back(session, query, pattern, &walk[w], rel - 1, walk_next + n,
+                                    20000 - n, &got) != OG_SUCCESS) {
+                                free(walk);
+                                free(walk_next);
+                                return OG_ERROR;
+                            }
+                            n += got;
+                        }
+                        memcpy(walk, walk_next, sizeof(cypher_row_t) * n);
+                        walk_count = n;
+                    }
+                    for (w = 0; w < walk_count; w++) {
+                        if (pattern->rel_count == 0) {
+                            if (produced >= cap) {
+                                free(walk);
+                                free(walk_next);
+                                return OG_ERROR;
+                            }
+                            out_rows[produced++] = walk[w];
+                            continue;
+                        }
+                        {
+                            uint32 got = 0;
+                            if (cypher_expand_row(session, query, pattern, &walk[w], 0, out_rows + produced,
+                                    cap - produced, &got) != OG_SUCCESS) {
+                                free(walk);
+                                free(walk_next);
+                                return OG_ERROR;
+                            }
+                            produced += got;
+                        }
+                    }
+                    free(walk);
+                    free(walk_next);
+                    continue;
+                }
+            }
             if (bound != NULL) {
                 bool32 ok = OG_FALSE;
-                cypher_row_t started = in_rows[i];
-                if (cypher_node_ok(session, query, &pattern->nodes[0], bound->vid, bound->type_id, &ok) != OG_SUCCESS) {
+                cypher_row_t *started = cypher_row_heap(&in_rows[i]);
+                if (started == NULL) {
+                    return OG_ERROR;
+                }
+                if (cypher_node_ok(session, query, &pattern->nodes[0], bound->vid, bound->type_id, &in_rows[i],
+                        &ok) != OG_SUCCESS) {
+                    free(started);
                     return OG_ERROR;
                 }
                 if (!ok) {
+                    free(started);
                     continue;
                 }
-                started.cursor_vid = bound->vid;
-                started.cursor_type = bound->type_id;
-                started.cursor_table = bound->property_table_id;
-                started.cursor_set = 1;
+                started->cursor_vid = bound->vid;
+                started->cursor_type = bound->type_id;
+                started->cursor_table = bound->property_table_id;
+                started->cursor_set = 1;
                 if (pattern->rel_count == 0) {
                     if (produced >= cap) {
+                        free(started);
                         return OG_ERROR;
                     }
-                    out_rows[produced++] = started;
+                    out_rows[produced++] = *started;
+                    free(started);
                     continue;
                 }
                 {
                     uint32 got = 0;
-                    if (cypher_expand_row(session, query, pattern, &started, 0, out_rows + produced, cap - produced,
+                    if (cypher_expand_row(session, query, pattern, started, 0, out_rows + produced, cap - produced,
                             &got) != OG_SUCCESS) {
+                        free(started);
                         return OG_ERROR;
                     }
                     produced += got;
                 }
-            } else if (pattern->nodes[0].label_count > 0 || pattern->nodes[0].prop_count > 0) {
+                free(started);
+            } else if (pattern->nodes[0].label_count > 0 || pattern->nodes[0].prop_count > 0 ||
+                pattern->nodes[0].var[0] != '\0') {
                 cypher_row_t *seed = (cypher_row_t *)calloc(cap, sizeof(cypher_row_t));
                 uint32 seed_count = 0;
                 uint32 s;
                 if (seed == NULL) {
                     return OG_ERROR;
                 }
-                if (cypher_seed_node(session, query, &pattern->nodes[0], seed, cap, &seed_count) != OG_SUCCESS) {
+                if (cypher_seed_node(session, query, &pattern->nodes[0], &in_rows[i], seed, cap, &seed_count) !=
+                    OG_SUCCESS) {
                     free(seed);
                     return OG_ERROR;
                 }
                 for (s = 0; s < seed_count; s++) {
-                    cypher_row_t merged = in_rows[i];
+                    cypher_row_t *merged = cypher_row_heap(&in_rows[i]);
                     uint32 sl;
+                    if (merged == NULL) {
+                        free(seed);
+                        return OG_ERROR;
+                    }
                     for (sl = 0; sl < seed[s].slot_count; sl++) {
-                        if (cypher_put_slot(&merged, &seed[s].slots[sl]) != OG_SUCCESS) {
+                        if (cypher_put_slot(merged, &seed[s].slots[sl]) != OG_SUCCESS) {
+                            free(merged);
                             free(seed);
                             return OG_ERROR;
                         }
                     }
-                    merged.cursor_vid = seed[s].cursor_vid;
-                    merged.cursor_type = seed[s].cursor_type;
-                    merged.cursor_table = seed[s].cursor_table;
-                    merged.cursor_set = 1;
+                    merged->cursor_vid = seed[s].cursor_vid;
+                    merged->cursor_type = seed[s].cursor_type;
+                    merged->cursor_table = seed[s].cursor_table;
+                    merged->cursor_set = 1;
                     if (pattern->rel_count == 0) {
                         if (produced >= cap) {
+                            free(merged);
                             free(seed);
                             return OG_ERROR;
                         }
-                        out_rows[produced++] = merged;
+                        out_rows[produced++] = *merged;
                     } else {
                         uint32 got = 0;
-                        if (cypher_expand_row(session, query, pattern, &merged, 0, out_rows + produced, cap - produced,
+                        if (cypher_expand_row(session, query, pattern, merged, 0, out_rows + produced, cap - produced,
                                 &got) != OG_SUCCESS) {
+                            free(merged);
                             free(seed);
                             return OG_ERROR;
                         }
                         produced += got;
                     }
+                    free(merged);
                 }
                 free(seed);
             } else {
@@ -1591,16 +2235,328 @@ static status_t cypher_match_pattern(knl_session_t *session, cypher_query_t *que
     return OG_SUCCESS;
 }
 
-static int cypher_has_aggr(cypher_query_t *query, const cypher_clause_t *clause)
+static int cypher_expr_has_aggr(cypher_query_t *query, int32 expr)
 {
+    cypher_expr_t *node;
     uint32 i;
-    for (i = 0; i < clause->ret_count; i++) {
-        uint8 kind = query->exprs[clause->rets[i].expr].kind;
-        if (kind == CYPHER_EXPR_AGGR || kind == CYPHER_EXPR_COLLECT) {
+
+    if (expr < 0 || (uint32)expr >= query->expr_count) {
+        return 0;
+    }
+    node = &query->exprs[expr];
+    if (node->kind == CYPHER_EXPR_AGGR || node->kind == CYPHER_EXPR_COLLECT) {
+        return 1;
+    }
+    if (cypher_expr_has_aggr(query, node->arg) || cypher_expr_has_aggr(query, node->left) ||
+        cypher_expr_has_aggr(query, node->right) || cypher_expr_has_aggr(query, node->extra)) {
+        return 1;
+    }
+    for (i = 0; i < node->kid_count; i++) {
+        if (cypher_expr_has_aggr(query, node->kids[i])) {
             return 1;
         }
     }
     return 0;
+}
+
+static int cypher_has_aggr(cypher_query_t *query, const cypher_clause_t *clause)
+{
+    uint32 i;
+    for (i = 0; i < clause->ret_count; i++) {
+        if (cypher_expr_has_aggr(query, clause->rets[i].expr)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cypher_has_nested_aggr(cypher_query_t *query, const cypher_clause_t *clause)
+{
+    uint32 i;
+    for (i = 0; i < clause->ret_count; i++) {
+        uint8 kind = query->exprs[clause->rets[i].expr].kind;
+        if (kind != CYPHER_EXPR_AGGR && kind != CYPHER_EXPR_COLLECT &&
+            cypher_expr_has_aggr(query, clause->rets[i].expr)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void cypher_collect_aggr_ids(cypher_query_t *query, int32 expr, int32 *ids, uint32 *n, uint32 cap)
+{
+    cypher_expr_t *node;
+    uint32 i;
+
+    if (expr < 0 || (uint32)expr >= query->expr_count) {
+        return;
+    }
+    node = &query->exprs[expr];
+    if (node->kind == CYPHER_EXPR_AGGR || node->kind == CYPHER_EXPR_COLLECT) {
+        for (i = 0; i < *n; i++) {
+            if (ids[i] == expr) {
+                return;
+            }
+        }
+        if (*n < cap) {
+            ids[(*n)++] = expr;
+        }
+        return;
+    }
+    cypher_collect_aggr_ids(query, node->arg, ids, n, cap);
+    cypher_collect_aggr_ids(query, node->left, ids, n, cap);
+    cypher_collect_aggr_ids(query, node->right, ids, n, cap);
+    cypher_collect_aggr_ids(query, node->extra, ids, n, cap);
+    for (i = 0; i < node->kid_count; i++) {
+        cypher_collect_aggr_ids(query, node->kids[i], ids, n, cap);
+    }
+}
+
+static void cypher_agg_init(cypher_query_t *query, int32 expr, cypher_val_t *val)
+{
+    cypher_val_null(val);
+    if (query->exprs[expr].kind == CYPHER_EXPR_COLLECT) {
+        val->kind = CYPHER_VAL_LIST;
+        val->is_null = 0;
+        snprintf(val->text, sizeof(val->text), "[]");
+    }
+}
+
+static status_t cypher_agg_add(knl_session_t *session, cypher_query_t *query, cypher_row_t *row, int32 expr,
+    cypher_val_t *acc)
+{
+    cypher_expr_t *agg = &query->exprs[expr];
+    cypher_val_t val;
+
+    if (agg->arg >= 0) {
+        OG_RETURN_IFERR(cypher_eval(session, query, row, agg->arg, &val));
+    } else {
+        cypher_val_text(&val, "1");
+    }
+    if (agg->kind == CYPHER_EXPR_COLLECT) {
+        if (!val.is_null) {
+            int skip = 0;
+            if (agg->distinct) {
+                uint32 n = cypher_list_count(cypher_val_chars(acc));
+                uint32 k;
+                for (k = 0; k < n; k++) {
+                    char piece[CYPHER_TEXT];
+                    cypher_list_item(cypher_val_chars(acc), k, piece, sizeof(piece));
+                    if (strcmp(piece, val.text) == 0) {
+                        skip = 1;
+                        break;
+                    }
+                }
+            }
+            if (!skip) {
+                cypher_list_append(acc, &val);
+            }
+        }
+        return OG_SUCCESS;
+    }
+    if (val.is_null && (agg->aggr != CYPHER_AGGR_COUNT || agg->arg >= 0)) {
+        return OG_SUCCESS;
+    }
+    if (acc->is_null) {
+        if (agg->aggr == CYPHER_AGGR_COUNT) {
+            cypher_val_text(acc, "1");
+        } else {
+            *acc = val;
+        }
+        return OG_SUCCESS;
+    }
+    if (agg->aggr == CYPHER_AGGR_COUNT) {
+        long long cur = atoll(acc->text);
+        snprintf(acc->text, sizeof(acc->text), "%lld", cur + 1);
+    } else if (agg->aggr == CYPHER_AGGR_SUM || agg->aggr == CYPHER_AGGR_AVG) {
+        snprintf(acc->text, sizeof(acc->text), "%.17g", strtod(acc->text, NULL) + strtod(val.text, NULL));
+    } else if (agg->aggr == CYPHER_AGGR_MIN) {
+        if (cypher_cmp_val(&val, acc) < 0) {
+            *acc = val;
+        }
+    } else if (cypher_cmp_val(&val, acc) > 0) {
+        *acc = val;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t cypher_project_nested(knl_session_t *session, cypher_query_t *query, const cypher_clause_t *clause,
+    cypher_row_t *rows, uint32 count, cypher_row_t *out, uint32 cap, uint32 *out_count)
+{
+    int32 ids[32];
+    uint32 agg_n = 0;
+    uint32 groups = 0;
+    uint32 i;
+    uint32 r;
+    char **keys = NULL;
+    cypher_val_t *acc = NULL;
+    cypher_val_t *ready = NULL;
+
+    *out_count = 0;
+    for (r = 0; r < clause->ret_count; r++) {
+        cypher_collect_aggr_ids(query, clause->rets[r].expr, ids, &agg_n, 32);
+    }
+    if (agg_n == 0) {
+        return OG_SUCCESS;
+    }
+    keys = (char **)calloc(count + 1, sizeof(char *));
+    acc = (cypher_val_t *)calloc((size_t)(count + 1) * agg_n, sizeof(cypher_val_t));
+    ready = (cypher_val_t *)calloc(query->expr_count == 0 ? 1 : query->expr_count, sizeof(cypher_val_t));
+    if (keys == NULL || acc == NULL || ready == NULL) {
+        free(keys);
+        free(acc);
+        free(ready);
+        return OG_ERROR;
+    }
+    for (i = 0; i < count; i++) {
+        char key[CYPHER_TEXT];
+        uint32 g;
+        uint32 found = groups;
+        uint32 a;
+        key[0] = '\0';
+        for (r = 0; r < clause->ret_count; r++) {
+            cypher_val_t val;
+            if (cypher_expr_has_aggr(query, clause->rets[r].expr)) {
+                continue;
+            }
+            if (cypher_eval(session, query, &rows[i], clause->rets[r].expr, &val) != OG_SUCCESS) {
+                goto fail;
+            }
+            strncat(key, val.is_null ? "" : val.text, sizeof(key) - strlen(key) - 1);
+            strncat(key, "\x1f", sizeof(key) - strlen(key) - 1);
+        }
+        for (g = 0; g < groups; g++) {
+            if (strcmp(keys[g], key) == 0) {
+                found = g;
+                break;
+            }
+        }
+        if (found == groups) {
+            if (groups >= cap) {
+                goto fail;
+            }
+            keys[groups] = strdup(key);
+            memset(&out[groups], 0, sizeof(out[groups]));
+            for (r = 0; r < clause->ret_count; r++) {
+                cypher_expr_t *expr = &query->exprs[clause->rets[r].expr];
+                cypher_slot_t slot;
+                if (cypher_expr_has_aggr(query, clause->rets[r].expr)) {
+                    continue;
+                }
+                if (expr->kind == CYPHER_EXPR_VAR) {
+                    cypher_slot_t *old = cypher_find_slot(&rows[i], expr->var);
+                    if (old != NULL) {
+                        slot = *old;
+                        snprintf(slot.name, sizeof(slot.name), "%s", clause->rets[r].alias);
+                        if (cypher_put_slot(&out[groups], &slot) != OG_SUCCESS) {
+                            goto fail;
+                        }
+                        continue;
+                    }
+                }
+                {
+                    cypher_val_t val;
+                    if (cypher_eval(session, query, &rows[i], clause->rets[r].expr, &val) != OG_SUCCESS ||
+                        cypher_slot_from_val(&slot, clause->rets[r].alias, &val) != OG_SUCCESS ||
+                        cypher_put_slot(&out[groups], &slot) != OG_SUCCESS) {
+                        goto fail;
+                    }
+                }
+            }
+            for (a = 0; a < agg_n; a++) {
+                cypher_agg_init(query, ids[a], &acc[groups * agg_n + a]);
+            }
+            groups++;
+        }
+        for (a = 0; a < agg_n; a++) {
+            if (cypher_agg_add(session, query, &rows[i], ids[a], &acc[found * agg_n + a]) != OG_SUCCESS) {
+                goto fail;
+            }
+        }
+    }
+    if (count == 0) {
+        uint32 grouped = 0;
+        for (r = 0; r < clause->ret_count; r++) {
+            if (!cypher_expr_has_aggr(query, clause->rets[r].expr)) {
+                grouped = 1;
+                break;
+            }
+        }
+        if (!grouped) {
+            memset(&out[0], 0, sizeof(out[0]));
+            for (r = 0; r < agg_n; r++) {
+                cypher_agg_init(query, ids[r], &acc[r]);
+                if (query->exprs[ids[r]].kind == CYPHER_EXPR_AGGR &&
+                    query->exprs[ids[r]].aggr == CYPHER_AGGR_COUNT) {
+                    cypher_val_text(&acc[r], "0");
+                }
+            }
+            groups = 1;
+        }
+    }
+    for (i = 0; i < groups; i++) {
+        uint32 a;
+        cypher_row_t row = out[i];
+        memset(ready, 0, sizeof(cypher_val_t) * (query->expr_count == 0 ? 1 : query->expr_count));
+        for (a = 0; a < agg_n; a++) {
+            cypher_val_t *val = &acc[i * agg_n + a];
+            if (query->exprs[ids[a]].kind == CYPHER_EXPR_AGGR && query->exprs[ids[a]].aggr == CYPHER_AGGR_COUNT &&
+                val->is_null) {
+                cypher_val_text(val, "0");
+            }
+            ready[ids[a]] = *val;
+        }
+        g_cypher_agg = ready;
+        g_cypher_agg_n = query->expr_count;
+        for (r = 0; r < clause->ret_count; r++) {
+            cypher_val_t val;
+            cypher_slot_t slot;
+            if (!cypher_expr_has_aggr(query, clause->rets[r].expr)) {
+                continue;
+            }
+            if (cypher_eval(session, query, &row, clause->rets[r].expr, &val) != OG_SUCCESS ||
+                cypher_slot_from_val(&slot, clause->rets[r].alias, &val) != OG_SUCCESS ||
+                cypher_put_slot(&row, &slot) != OG_SUCCESS) {
+                g_cypher_agg = NULL;
+                g_cypher_agg_n = 0;
+                goto fail;
+            }
+        }
+        g_cypher_agg = NULL;
+        g_cypher_agg_n = 0;
+        out[i] = row;
+    }
+    *out_count = groups;
+    if (clause->where_expr >= 0) {
+        uint32 kept = 0;
+        for (i = 0; i < groups; i++) {
+            cypher_val_t pred;
+            if (cypher_eval(session, query, &out[i], clause->where_expr, &pred) != OG_SUCCESS) {
+                goto fail;
+            }
+            if (cypher_true(&pred)) {
+                out[kept++] = out[i];
+            }
+        }
+        *out_count = kept;
+    }
+    for (i = 0; i < groups; i++) {
+        free(keys[i]);
+    }
+    free(keys);
+    free(acc);
+    free(ready);
+    return OG_SUCCESS;
+fail:
+    g_cypher_agg = NULL;
+    g_cypher_agg_n = 0;
+    for (i = 0; i < groups; i++) {
+        free(keys[i]);
+    }
+    free(keys);
+    free(acc);
+    free(ready);
+    return OG_ERROR;
 }
 
 static status_t cypher_project_clause(knl_session_t *session, cypher_query_t *query, const cypher_clause_t *clause,
@@ -1610,6 +2566,9 @@ static status_t cypher_project_clause(knl_session_t *session, cypher_query_t *qu
     uint32 produced = 0;
 
     *out_count = 0;
+    if (cypher_has_nested_aggr(query, clause)) {
+        return cypher_project_nested(session, query, clause, rows, count, out, cap, out_count);
+    }
     if (cypher_has_aggr(query, clause)) {
         /* Group by non-aggregate items. One group key is the concatenation of those values. */
         char **keys = (char **)calloc(count + 1, sizeof(char *));
@@ -1689,11 +2648,11 @@ static status_t cypher_project_clause(knl_session_t *session, cypher_query_t *qu
                     if (!val.is_null) {
                         int skip = 0;
                         if (agg->distinct) {
-                            uint32 n = cypher_list_count(slot->val.text);
+                            uint32 n = cypher_list_count(cypher_val_chars(&slot->val));
                             uint32 k;
                             for (k = 0; k < n; k++) {
                                 char piece[CYPHER_TEXT];
-                                cypher_list_item(slot->val.text, k, piece, sizeof(piece));
+                                cypher_list_item(cypher_val_chars(&slot->val), k, piece, sizeof(piece));
                                 if (strcmp(piece, val.text) == 0) {
                                     skip = 1;
                                     break;
@@ -1707,7 +2666,7 @@ static status_t cypher_project_clause(knl_session_t *session, cypher_query_t *qu
                     }
                     continue;
                 }
-                if (val.is_null && agg->aggr != CYPHER_AGGR_COUNT) {
+                if (val.is_null && (agg->kind != CYPHER_EXPR_AGGR || agg->aggr != CYPHER_AGGR_COUNT || agg->arg >= 0)) {
                     continue;
                 }
                 if (slot->val.is_null) {
@@ -1736,23 +2695,64 @@ static status_t cypher_project_clause(knl_session_t *session, cypher_query_t *qu
         }
         if (count == 0) {
             uint32 r;
-            memset(&out[0], 0, sizeof(out[0]));
+            uint32 grouped = 0;
+            for (r = 0; r < clause->ret_count; r++) {
+                uint8 kind = query->exprs[clause->rets[r].expr].kind;
+                if (kind != CYPHER_EXPR_AGGR && kind != CYPHER_EXPR_COLLECT) {
+                    grouped = 1;
+                    break;
+                }
+            }
+            /* A grouped aggregate over no rows has no groups. A bare aggregate still returns one row. */
+            if (!grouped) {
+                memset(&out[0], 0, sizeof(out[0]));
+                for (r = 0; r < clause->ret_count; r++) {
+                    cypher_expr_t *agg = &query->exprs[clause->rets[r].expr];
+                    cypher_val_t val;
+                    cypher_slot_t slot;
+                    cypher_val_null(&val);
+                    if (agg->kind == CYPHER_EXPR_AGGR && agg->aggr == CYPHER_AGGR_COUNT) {
+                        cypher_val_text(&val, "0");
+                    } else if (agg->kind == CYPHER_EXPR_COLLECT) {
+                        val.kind = CYPHER_VAL_LIST;
+                        val.is_null = 0;
+                        snprintf(val.text, sizeof(val.text), "[]");
+                    }
+                    OG_RETURN_IFERR(cypher_slot_from_val(&slot, clause->rets[r].alias, &val));
+                    OG_RETURN_IFERR(cypher_put_slot(&out[0], &slot));
+                }
+                produced = 1;
+            }
+        }
+        for (i = 0; i < produced; i++) {
+            uint32 r;
             for (r = 0; r < clause->ret_count; r++) {
                 cypher_expr_t *agg = &query->exprs[clause->rets[r].expr];
-                cypher_val_t val;
-                cypher_slot_t slot;
-                cypher_val_null(&val);
-                if (agg->kind == CYPHER_EXPR_AGGR && agg->aggr == CYPHER_AGGR_COUNT) {
-                    cypher_val_text(&val, "0");
-                } else if (agg->kind == CYPHER_EXPR_COLLECT) {
-                    val.kind = CYPHER_VAL_LIST;
-                    val.is_null = 0;
-                    snprintf(val.text, sizeof(val.text), "[]");
+                cypher_slot_t *slot = cypher_find_slot(&out[i], clause->rets[r].alias);
+                if (agg->kind == CYPHER_EXPR_AGGR && agg->aggr == CYPHER_AGGR_COUNT && slot != NULL &&
+                    slot->val.is_null) {
+                    cypher_val_text(&slot->val, "0");
+                    slot->kind = 4;
                 }
-                OG_RETURN_IFERR(cypher_slot_from_val(&slot, clause->rets[r].alias, &val));
-                OG_RETURN_IFERR(cypher_put_slot(&out[0], &slot));
             }
-            produced = 1;
+        }
+        if (clause->where_expr >= 0) {
+            uint32 kept = 0;
+            for (i = 0; i < produced; i++) {
+                cypher_val_t pred;
+                if (cypher_eval(session, query, &out[i], clause->where_expr, &pred) != OG_SUCCESS) {
+                    uint32 k;
+                    for (k = 0; k < groups; k++) {
+                        free(keys[k]);
+                    }
+                    free(keys);
+                    return OG_ERROR;
+                }
+                if (cypher_true(&pred)) {
+                    out[kept++] = out[i];
+                }
+            }
+            produced = kept;
         }
         for (i = 0; i < groups; i++) {
             free(keys[i]);
@@ -1849,21 +2849,29 @@ static status_t cypher_exec_create(knl_session_t *session, cypher_query_t *query
                 def.extra_label_count++;
             }
         }
-        def.prop_count = node->prop_count;
+        def.prop_count = 0;
         {
             uint32 p;
             for (p = 0; p < node->prop_count; p++) {
                 cypher_val_t val;
-                snprintf(def.props[p].name, sizeof(def.props[p].name), "%s", node->prop_name[p]);
+                uint32 at = def.prop_count;
                 if (node->prop_expr[p] >= 0) {
                     OG_RETURN_IFERR(cypher_eval(session, query, row, node->prop_expr[p], &val));
-                    snprintf(def.props[p].value, sizeof(def.props[p].value), "%s", val.is_null ? "" : val.text);
-                } else if (node->prop_is_param[p]) {
-                    OG_RETURN_IFERR(graph_bind_get(session->id, node->prop_value[p], def.props[p].value,
-                        sizeof(def.props[p].value)));
-                } else {
-                    snprintf(def.props[p].value, sizeof(def.props[p].value), "%s", node->prop_value[p]);
+                    if (val.is_null) {
+                        /* A null property is absent, so coalesce can fall through. */
+                        continue;
+                    }
                 }
+                snprintf(def.props[at].name, sizeof(def.props[at].name), "%s", node->prop_name[p]);
+                if (node->prop_expr[p] >= 0) {
+                    snprintf(def.props[at].value, sizeof(def.props[at].value), "%s", val.text);
+                } else if (node->prop_is_param[p]) {
+                    OG_RETURN_IFERR(graph_bind_get(session->id, node->prop_value[p], def.props[at].value,
+                        sizeof(def.props[at].value)));
+                } else {
+                    snprintf(def.props[at].value, sizeof(def.props[at].value), "%s", node->prop_value[p]);
+                }
+                def.prop_count++;
             }
         }
         {
@@ -1898,6 +2906,23 @@ static status_t cypher_exec_create(knl_session_t *session, cypher_query_t *query
         }
         OG_RETURN_IFERR(cypher_read_external_id(session, query, row, left->var, def.src_key, sizeof(def.src_key)));
         OG_RETURN_IFERR(cypher_read_external_id(session, query, row, right->var, def.dst_key, sizeof(def.dst_key)));
+        def.prop_count = rel->prop_count;
+        {
+            uint32 ep;
+            for (ep = 0; ep < rel->prop_count; ep++) {
+                cypher_val_t pval;
+                snprintf(def.props[ep].name, sizeof(def.props[ep].name), "%s", rel->prop_name[ep]);
+                if (rel->prop_expr[ep] >= 0) {
+                    OG_RETURN_IFERR(cypher_eval(session, query, row, rel->prop_expr[ep], &pval));
+                    snprintf(def.props[ep].value, sizeof(def.props[ep].value), "%s", pval.is_null ? "" : pval.text);
+                } else if (rel->prop_is_param[ep]) {
+                    OG_RETURN_IFERR(graph_bind_get(session->id, rel->prop_value[ep], def.props[ep].value,
+                        sizeof(def.props[ep].value)));
+                } else {
+                    snprintf(def.props[ep].value, sizeof(def.props[ep].value), "%s", rel->prop_value[ep]);
+                }
+            }
+        }
         snprintf(def.src_name, sizeof(def.src_name), "%s",
             src_slot->type_name[0] ? src_slot->type_name : left->type_name);
         snprintf(def.dst_name, sizeof(def.dst_name), "%s",
@@ -1936,6 +2961,25 @@ static status_t cypher_exec_create(knl_session_t *session, cypher_query_t *query
     return OG_SUCCESS;
 }
 
+static status_t cypher_order_row(cypher_query_t *query, const cypher_row_t *base, uint32 index, cypher_row_t *out)
+{
+    uint32 col;
+    *out = *base;
+    for (col = 0; col < query->col_count; col++) {
+        cypher_val_t val;
+        cypher_slot_t slot;
+        cypher_val_null(&val);
+        if (!query->nulls[index * query->col_count + col]) {
+            cypher_val_text(&val, query->cells + ((size_t)index * query->col_count + col) * CYPHER_TEXT);
+        }
+        if (cypher_slot_from_val(&slot, query->col_name[col], &val) != OG_SUCCESS ||
+            cypher_put_slot(out, &slot) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+    }
+    return OG_SUCCESS;
+}
+
 status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
 {
     knl_session_t *session = (knl_session_t *)handle;
@@ -1952,6 +2996,11 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
         knl_set_session_scn(session, OG_INVALID_ID64);
     }
     query->query_scn = session->query_scn;
+    g_cypher_lists = query;
+    free(query->cells);
+    free(query->nulls);
+    query->cells = NULL;
+    query->nulls = NULL;
     rows = (cypher_row_t *)calloc(CYPHER_WORK_CAP, sizeof(cypher_row_t));
     next = (cypher_row_t *)calloc(CYPHER_WORK_CAP, sizeof(cypher_row_t));
     hold = (cypher_row_t *)calloc(CYPHER_WORK_CAP, sizeof(cypher_row_t));
@@ -1962,9 +3011,10 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
         OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)sizeof(cypher_row_t) * CYPHER_WORK_CAP, "cypher rows");
         return OG_ERROR;
     }
-    /* A write query starts with one empty row so CREATE can run after MATCH. */
-    if (query->clause_count > 0 && query->clauses[0].kind != CYPHER_CLAUSE_MATCH &&
-        query->clauses[0].kind != CYPHER_CLAUSE_OPTIONAL) {
+    /* A write query starts with one empty row so CREATE can run after MATCH.
+     * OPTIONAL MATCH as the first clause also starts from one empty row, so a
+     * miss still yields that row with the pattern variables left null. */
+    if (query->clause_count > 0 && query->clauses[0].kind != CYPHER_CLAUSE_MATCH) {
         count = 1;
     }
     for (c = 0; c < query->clause_count; c++) {
@@ -1974,14 +3024,13 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
             if (clause->kind == CYPHER_CLAUSE_OPTIONAL && count > 0) {
                 uint32 produced = 0;
                 for (i = 0; i < count; i++) {
-                    cypher_row_t one = rows[i];
                     uint32 got = 0;
                     uint32 matched = 1;
-                    cypher_row_t *cur = &one;
+                    cypher_row_t *cur = &rows[i];
                     cypher_row_t *dst = next;
                     for (p = 0; p < clause->pattern_count; p++) {
                         if (cypher_match_pattern(session, query, &query->patterns[clause->pattern_start + p], cur,
-                                matched, dst, CYPHER_WORK_CAP, &got) != OG_SUCCESS) {
+                                matched, dst, CYPHER_WORK_CAP, &got, OG_FALSE) != OG_SUCCESS) {
                             free(rows);
                             free(next);
                             free(hold);
@@ -2002,7 +3051,30 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
                             free(hold);
                             return OG_ERROR;
                         }
-                        hold[produced++] = one;
+                        hold[produced] = rows[i];
+                        for (p = 0; p < clause->pattern_count; p++) {
+                            const cypher_pattern_t *pattern = &query->patterns[clause->pattern_start + p];
+                            uint32 n;
+                            for (n = 0; n < pattern->node_count; n++) {
+                                if (pattern->nodes[n].var[0] != '\0' &&
+                                    cypher_find_slot(&hold[produced], pattern->nodes[n].var) == NULL) {
+                                    cypher_slot_t slot;
+                                    memset(&slot, 0, sizeof(slot));
+                                    snprintf(slot.name, sizeof(slot.name), "%s", pattern->nodes[n].var);
+                                    slot.kind = 5;
+                                    (void)cypher_put_slot(&hold[produced], &slot);
+                                }
+                            }
+                            if (pattern->path_var[0] != '\0' &&
+                                cypher_find_slot(&hold[produced], pattern->path_var) == NULL) {
+                                cypher_slot_t slot;
+                                memset(&slot, 0, sizeof(slot));
+                                snprintf(slot.name, sizeof(slot.name), "%s", pattern->path_var);
+                                slot.kind = 5;
+                                (void)cypher_put_slot(&hold[produced], &slot);
+                            }
+                        }
+                        produced++;
                         continue;
                     }
                     if (clause->where_expr >= 0) {
@@ -2022,7 +3094,30 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
                         }
                         matched = kept;
                         if (matched == 0) {
-                            hold[produced++] = one;
+                            hold[produced] = rows[i];
+                            for (p = 0; p < clause->pattern_count; p++) {
+                                const cypher_pattern_t *pattern = &query->patterns[clause->pattern_start + p];
+                                uint32 n;
+                                for (n = 0; n < pattern->node_count; n++) {
+                                    if (pattern->nodes[n].var[0] != '\0' &&
+                                        cypher_find_slot(&hold[produced], pattern->nodes[n].var) == NULL) {
+                                        cypher_slot_t slot;
+                                        memset(&slot, 0, sizeof(slot));
+                                        snprintf(slot.name, sizeof(slot.name), "%s", pattern->nodes[n].var);
+                                        slot.kind = 5;
+                                        (void)cypher_put_slot(&hold[produced], &slot);
+                                    }
+                                }
+                                if (pattern->path_var[0] != '\0' &&
+                                    cypher_find_slot(&hold[produced], pattern->path_var) == NULL) {
+                                    cypher_slot_t slot;
+                                    memset(&slot, 0, sizeof(slot));
+                                    snprintf(slot.name, sizeof(slot.name), "%s", pattern->path_var);
+                                    slot.kind = 5;
+                                    (void)cypher_put_slot(&hold[produced], &slot);
+                                }
+                            }
+                            produced++;
                             continue;
                         }
                     }
@@ -2041,7 +3136,7 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
             for (p = 0; p < clause->pattern_count; p++) {
                 uint32 got = 0;
                 if (cypher_match_pattern(session, query, &query->patterns[clause->pattern_start + p], rows, count, next,
-                        CYPHER_WORK_CAP, &got) != OG_SUCCESS) {
+                        CYPHER_WORK_CAP, &got, (c == 0 && p == 0) ? OG_TRUE : OG_FALSE) != OG_SUCCESS) {
                     free(rows);
                     free(next);
                     return OG_ERROR;
@@ -2079,18 +3174,14 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
                     free(next);
                     return OG_ERROR;
                 }
-                n = list.is_null ? 0 : cypher_list_count(list.text);
+                n = list.is_null ? 0 : cypher_list_count(cypher_val_chars(&list));
                 for (k = 0; k < n; k++) {
                     cypher_row_t row = rows[i];
                     cypher_slot_t slot;
                     cypher_val_t item;
                     char piece[CYPHER_TEXT];
-                    cypher_list_item(list.text, k, piece, sizeof(piece));
-                    cypher_val_text(&item, piece);
-                    if (piece[0] != '\0' && strspn(piece, "0123456789") == strlen(piece)) {
-                        item.kind = CYPHER_VAL_NODE;
-                        item.vid = (graph_vid_t)strtoull(piece, NULL, 10);
-                    }
+                    cypher_list_item(cypher_val_chars(&list), k, piece, sizeof(piece));
+                    cypher_restore_list_item(piece, &item);
                     if (cypher_slot_from_val(&slot, clause->unwind_alias, &item) != OG_SUCCESS ||
                         cypher_put_slot(&row, &slot) != OG_SUCCESS) {
                         free(rows);
@@ -2108,9 +3199,9 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
             memcpy(rows, next, sizeof(cypher_row_t) * produced);
             count = produced;
         } else if (clause->kind == CYPHER_CLAUSE_CREATE) {
-            if (count == 0) {
-                count = 1;
-            }
+            /* A preceding MATCH that found nothing leaves zero rows. CREATE runs
+             * only for those rows. A query that starts with CREATE already has
+             * the one empty row installed before the clause loop. */
             for (i = 0; i < count; i++) {
                 for (p = 0; p < clause->pattern_count; p++) {
                     if (cypher_exec_create(session, query, &rows[i], &query->patterns[clause->pattern_start + p]) !=
@@ -2127,6 +3218,99 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
                 free(rows);
                 free(next);
                 return OG_ERROR;
+            }
+            if (clause->distinct && got > 1) {
+                uint32 kept = 0;
+                for (i = 0; i < got; i++) {
+                    uint32 prev;
+                    int dup = 0;
+                    for (prev = 0; prev < kept && !dup; prev++) {
+                        uint32 r;
+                        int same = 1;
+                        for (r = 0; r < clause->ret_count; r++) {
+                            cypher_slot_t *left = cypher_find_slot(&next[prev], clause->rets[r].alias);
+                            cypher_slot_t *right = cypher_find_slot(&next[i], clause->rets[r].alias);
+                            if (left != NULL && right != NULL && left->kind == 1 && right->kind == 1) {
+                                if (left->vid != right->vid) {
+                                    same = 0;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (left != NULL && right != NULL && left->kind == 2 && right->kind == 2) {
+                                if (left->eid != right->eid) {
+                                    same = 0;
+                                    break;
+                                }
+                                continue;
+                            }
+                            {
+                                const char *lt = left == NULL || left->val.is_null ? "" : left->val.text;
+                                const char *rt = right == NULL || right->val.is_null ? "" : right->val.text;
+                                if (strcmp(lt, rt) != 0) {
+                                    same = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        if (same) {
+                            dup = 1;
+                        }
+                    }
+                    if (!dup) {
+                        next[kept++] = next[i];
+                    }
+                }
+                got = kept;
+            }
+            if (clause->order_count > 0 && got > 1) {
+                uint32 a;
+                for (a = 0; a < got; a++) {
+                    uint32 b;
+                    for (b = a + 1; b < got; b++) {
+                        uint32 o;
+                        int cmp = 0;
+                        for (o = 0; o < clause->order_count && cmp == 0; o++) {
+                            cypher_val_t left;
+                            cypher_val_t right;
+                            if (cypher_eval(session, query, &next[a], clause->orders[o].expr, &left) != OG_SUCCESS ||
+                                cypher_eval(session, query, &next[b], clause->orders[o].expr, &right) != OG_SUCCESS) {
+                                free(rows);
+                                free(next);
+                                free(hold);
+                                return OG_ERROR;
+                            }
+                            if (left.is_null && right.is_null) {
+                                cmp = 0;
+                            } else if (left.is_null) {
+                                cmp = clause->orders[o].desc ? -1 : 1;
+                            } else if (right.is_null) {
+                                cmp = clause->orders[o].desc ? 1 : -1;
+                            } else {
+                                cmp = cypher_cmp_val(&left, &right);
+                                if (clause->orders[o].desc) {
+                                    cmp = -cmp;
+                                }
+                            }
+                        }
+                        if (cmp > 0) {
+                            cypher_row_t swap = next[a];
+                            next[a] = next[b];
+                            next[b] = swap;
+                        }
+                    }
+                }
+            }
+            if (clause->has_skip) {
+                if (clause->skip >= got) {
+                    got = 0;
+                } else {
+                    memmove(next, next + clause->skip, sizeof(cypher_row_t) * (got - clause->skip));
+                    got -= clause->skip;
+                }
+            }
+            if (clause->has_limit && clause->limit < got) {
+                got = clause->limit;
             }
             memcpy(rows, next, sizeof(cypher_row_t) * got);
             count = got;
@@ -2157,7 +3341,7 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
                             cell[0] = '\0';
                         } else {
                             query->nulls[out * query->col_count + col] = 0;
-                            snprintf(cell, CYPHER_TEXT, "%s", slot->val.text);
+                            snprintf(cell, CYPHER_TEXT, "%s", cypher_val_chars(&slot->val));
                         }
                     }
                     out++;
@@ -2175,7 +3359,7 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
                         }
                         query->nulls[out * query->col_count + col] = val.is_null;
                         snprintf(query->cells + ((size_t)out * query->col_count + col) * CYPHER_TEXT, CYPHER_TEXT, "%s",
-                            val.is_null ? "" : val.text);
+                            val.is_null ? "" : cypher_val_chars(&val));
                     }
                     if (query->distinct) {
                         uint32 prev;
@@ -2232,9 +3416,15 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
                                     }
                                 }
                             }
-                            if (!resolved && a < count && b < count) {
-                                if (cypher_eval(session, query, &rows[a], expr, &left) != OG_SUCCESS ||
-                                    cypher_eval(session, query, &rows[b], expr, &right) != OG_SUCCESS) {
+                            if (!resolved) {
+                                cypher_row_t left_row;
+                                cypher_row_t right_row;
+                                const cypher_row_t *left_base = cypher_has_aggr(query, clause) ? &next[a] : &rows[a];
+                                const cypher_row_t *right_base = cypher_has_aggr(query, clause) ? &next[b] : &rows[b];
+                                if (cypher_order_row(query, left_base, a, &left_row) != OG_SUCCESS ||
+                                    cypher_order_row(query, right_base, b, &right_row) != OG_SUCCESS ||
+                                    cypher_eval(session, query, &left_row, expr, &left) != OG_SUCCESS ||
+                                    cypher_eval(session, query, &right_row, expr, &right) != OG_SUCCESS) {
                                     free(rows);
                                     free(next);
                                     return OG_ERROR;
@@ -2421,6 +3611,31 @@ status_t cypher_send_rows(sql_stmt_t *stmt, cypher_query_t *query)
     stmt->total_rows = query->row_count;
     stmt->eof = (query->sent_rows >= query->row_count) ? OG_TRUE : OG_FALSE;
     return OG_SUCCESS;
+}
+
+void cypher_free_query(cypher_query_t *query)
+{
+    if (query == NULL) {
+        return;
+    }
+    free(query->cells);
+    free(query->nulls);
+    query->cells = NULL;
+    query->nulls = NULL;
+    if (query->list_bufs != NULL) {
+        uint32 i;
+        for (i = 0; i < query->list_buf_count; i++) {
+            free(query->list_bufs[i]);
+        }
+        free(query->list_bufs);
+        query->list_bufs = NULL;
+        query->list_buf_count = 0;
+        query->list_buf_cap = 0;
+    }
+    if (g_cypher_lists == query) {
+        g_cypher_lists = NULL;
+    }
+    free(query);
 }
 
 status_t cypher_run_statement(sql_stmt_t *stmt)

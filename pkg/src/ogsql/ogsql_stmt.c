@@ -207,6 +207,14 @@ void sql_release_context(sql_stmt_t *stmt)
         return;
     }
 
+    if (stmt->context->type == OGSQL_TYPE_GRAPH_VERTEX && stmt->context->entry != NULL) {
+        graph_ddl_def_t *graph_def = (graph_ddl_def_t *)stmt->context->entry;
+        if (graph_def->cypher_query != NULL) {
+            cypher_free_query((cypher_query_t *)graph_def->cypher_query);
+            graph_def->cypher_query = NULL;
+        }
+    }
+
     sql_ctx = stmt->context;
     cm_spin_lock(&sql_ctx->ctrl.lock, NULL);
     sql_ctx->stat.vm_stat.open_pages += stmt->vm_stat.open_pages;

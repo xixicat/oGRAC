@@ -971,7 +971,10 @@ status_t sql_parse_match_vertex(sql_stmt_t *stmt)
             OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)sizeof(cypher_query_t), "cypher query");
             return OG_ERROR;
         }
-        OG_RETURN_IFERR(cypher_parse_query(sql->value.str, sql->value.len, query));
+        if (cypher_parse_query(sql->value.str, sql->value.len, query) != OG_SUCCESS) {
+            cypher_free_query(query);
+            return OG_ERROR;
+        }
         def->vertex_op = GRAPH_VERTEX_OP_QUERY;
         def->cypher_query = query;
         stmt->context->entry = def;
@@ -1093,9 +1096,29 @@ status_t sql_parse_graph_io(sql_stmt_t *stmt)
         OG_RETURN_IFERR(lex_expected_fetch(lex, &word));
         if ((word.text.len >= 2) && (word.text.str[0] == '\'' || word.text.str[0] == '"') &&
             word.text.str[word.text.len - 1] == word.text.str[0]) {
-            OG_RETURN_IFERR(graph_copy_span(def->bind_value, GRAPH_NAME_LEN, word.text.str + 1, word.text.len - 2));
+            if (word.text.len == 2) {
+                def->bind_value[0] = '\0';
+            } else {
+                uint32 src = 1;
+                uint32 dst = 0;
+                uint32 end = word.text.len - 1;
+                char quote = word.text.str[0];
+                while (src < end) {
+                    if (dst + 1 >= sizeof(def->bind_value)) {
+                        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "graph bind value");
+                        return OG_ERROR;
+                    }
+                    if (word.text.str[src] == quote && src + 1 < end && word.text.str[src + 1] == quote) {
+                        def->bind_value[dst++] = quote;
+                        src += 2;
+                    } else {
+                        def->bind_value[dst++] = word.text.str[src++];
+                    }
+                }
+                def->bind_value[dst] = '\0';
+            }
         } else {
-            OG_RETURN_IFERR(graph_copy_word(&word, def->bind_value, GRAPH_NAME_LEN));
+            OG_RETURN_IFERR(graph_copy_word(&word, def->bind_value, sizeof(def->bind_value)));
         }
         OG_RETURN_IFERR(lex_expected_end(lex));
         stmt->context->entry = def;

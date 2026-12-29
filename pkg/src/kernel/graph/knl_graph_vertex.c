@@ -74,7 +74,7 @@ typedef struct st_graph_vertex_prefix {
 typedef struct st_graph_bind_slot {
     uint32 sid;
     char name[64];
-    char value[GRAPH_NAME_LEN];
+    char value[1024];
     uint8 used;
 } graph_bind_slot_t;
 
@@ -162,7 +162,7 @@ static status_t graph_bind_put(uint32 sid, const char *name, const char *value)
     }
     for (i = 0; i < GRAPH_BIND_SLOTS; i++) {
         if (g_graph_binds[i].used && g_graph_binds[i].sid == sid && graph_name_eq(g_graph_binds[i].name, name)) {
-            graph_copy_name(g_graph_binds[i].value, GRAPH_NAME_LEN, value);
+            graph_copy_name(g_graph_binds[i].value, sizeof(g_graph_binds[i].value), value);
             return OG_SUCCESS;
         }
         if (!g_graph_binds[i].used && free_slot < 0) {
@@ -176,8 +176,19 @@ static status_t graph_bind_put(uint32 sid, const char *name, const char *value)
     g_graph_binds[free_slot].used = 1;
     g_graph_binds[free_slot].sid = sid;
     graph_copy_name(g_graph_binds[free_slot].name, sizeof(g_graph_binds[free_slot].name), name);
-    graph_copy_name(g_graph_binds[free_slot].value, GRAPH_NAME_LEN, value);
+    graph_copy_name(g_graph_binds[free_slot].value, sizeof(g_graph_binds[free_slot].value), value);
     return OG_SUCCESS;
+}
+
+void graph_bind_clear(uint32 sid)
+{
+    uint32 i;
+
+    for (i = 0; i < GRAPH_BIND_SLOTS; i++) {
+        if (g_graph_binds[i].used && g_graph_binds[i].sid == sid) {
+            g_graph_binds[i].used = 0;
+        }
+    }
 }
 
 status_t graph_bind_get(uint32 sid, const char *name, char *value, uint32 cap)
@@ -1008,27 +1019,144 @@ static status_t graph_write_itl(knl_session_t *session, uint8 *page, uint32 page
     return OG_SUCCESS;
 }
 
-static status_t graph_choose_itl(uint8 *page, uint32 page_size, xid_t xid, uint8 *itl_id)
+static void graph_log_page_bytes(knl_session_t *session, page_id_t page_id, uint16 offset, const void *data,
+    uint16 size)
+{
+    rd_graph_update_bytes_t redo;
+    char buf[sizeof(rd_graph_update_bytes_t) + sizeof(pcr_itl_t)];
+    errno_t ret;
+
+    if (size == 0 || size > sizeof(pcr_itl_t)) {
+        return;
+    }
+    ret = memset_sp(&redo, sizeof(redo), 0, sizeof(redo));
+    knl_securec_check(ret);
+    redo.page_id = page_id;
+    redo.offset = offset;
+    redo.size = size;
+    ret = memcpy_sp(buf, sizeof(buf), &redo, sizeof(redo));
+    knl_securec_check(ret);
+    ret = memcpy_sp(buf + sizeof(redo), size, data, size);
+    knl_securec_check(ret);
+    log_put(session, RD_GRAPH_UPDATE_BYTES, buf, (uint32)sizeof(redo) + size, LOG_ENTRY_FLAG_NONE);
+}
+
+static int graph_itl_ended(knl_session_t *session, pcr_itl_t *itl, txn_info_t *info)
+{
+    if (itl == NULL || !itl->is_active) {
+        return itl != NULL && !itl->is_active;
+    }
+    tx_get_pcr_itl_info(session, OG_FALSE, itl, info);
+    return info->status == (uint8)XACT_END;
+}
+
+static void graph_clean_vertex_itl(knl_session_t *session, uint8 *page, page_id_t physical,
+    graph_vertex_page_header_t *header, uint8 itl_id, const txn_info_t *info)
+{
+    pcr_itl_t *itl = (pcr_itl_t *)(page + header->itl_offset + (uint32)itl_id * sizeof(pcr_itl_t));
+    uint16 offset = (uint16)(header->itl_offset + (uint32)itl_id * sizeof(pcr_itl_t));
+
+    if (!itl->is_active) {
+        return;
+    }
+    itl->scn = info->scn;
+    itl->is_owscn = (uint16)info->is_owscn;
+    itl->is_active = 0;
+    graph_log_page_bytes(session, physical, offset, itl, (uint16)sizeof(pcr_itl_t));
+}
+
+static void graph_detach_vertex_itl(knl_session_t *session, uint8 *page, uint32 page_size, page_id_t physical,
+    graph_vertex_page_header_t *header, uint8 itl_id)
+{
+    uint16 slot_id;
+
+    for (slot_id = 0; slot_id < header->slots_per_page; slot_id++) {
+        graph_vertex_slot_0_t *slot = (graph_vertex_slot_0_t *)graph_slot_bytes(page, page_size, slot_id);
+        uint16 offset;
+
+        if (slot == NULL || (slot->meta.flags & GRAPH_VERTEX_FLAG_ALLOCATED) == 0 || slot->meta.itl_id != itl_id) {
+            continue;
+        }
+        slot->meta.itl_id = GRAPH_ITL_DETACHED;
+        offset = (uint16)((uint8 *)&slot->meta.itl_id - page);
+        graph_log_page_bytes(session, physical, offset, &slot->meta.itl_id, 1);
+    }
+}
+
+static status_t graph_choose_itl(knl_session_t *session, uint8 *page, uint32 page_size, page_id_t physical,
+    uint8 *itl_id)
 {
     graph_vertex_page_header_t *header = graph_slot_header(page, page_size);
     uint8 i;
+    uint8 reuse = 0xFF;
+    txn_info_t info;
 
-    if (header == NULL) {
+    if (header == NULL || session->rm == NULL) {
         return OG_ERROR;
     }
     for (i = 0; i < header->itl_count; i++) {
         pcr_itl_t *itl = (pcr_itl_t *)(page + header->itl_offset + (uint32)i * sizeof(pcr_itl_t));
-        if (itl->is_active && itl->xid.value == xid.value) {
+        if (itl->is_active && itl->xid.value == session->rm->xid.value) {
             *itl_id = i;
             return OG_SUCCESS;
         }
     }
-    if (header->itl_count >= header->itl_capacity) {
+    for (i = 0; i < header->itl_count; i++) {
+        pcr_itl_t *itl = (pcr_itl_t *)(page + header->itl_offset + (uint32)i * sizeof(pcr_itl_t));
+        if (graph_itl_ended(session, itl, &info)) {
+            graph_clean_vertex_itl(session, page, physical, header, i, &info);
+            if (reuse == 0xFF) {
+                reuse = i;
+            }
+        }
+    }
+    if (header->itl_count < header->itl_capacity) {
+        *itl_id = header->itl_count;
+        return OG_SUCCESS;
+    }
+    if (reuse == 0xFF) {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "vertex itl");
         return OG_ERROR;
     }
-    *itl_id = header->itl_count;
+    graph_detach_vertex_itl(session, page, page_size, physical, header, reuse);
+    *itl_id = reuse;
     return OG_SUCCESS;
+}
+
+status_t graph_vertex_prepare_itl(knl_handle_t handle, page_id_t physical, uint8 *itl_id)
+{
+    knl_session_t *session = (knl_session_t *)handle;
+    uint32 page_size = DEFAULT_PAGE_SIZE(session);
+
+    if (itl_id == NULL) {
+        return OG_ERROR;
+    }
+    if (session->rm->txn == NULL && tx_begin(session) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (undo_prepare(session, 64, OG_TRUE, OG_FALSE) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    log_atomic_op_begin(session);
+    buf_enter_page(session, physical, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+    if (CURR_PAGE(session) == NULL || ((page_head_t *)CURR_PAGE(session))->type != PAGE_TYPE_GRAPH_VERTEX ||
+        graph_choose_itl(session, (uint8 *)CURR_PAGE(session), page_size, physical, itl_id) != OG_SUCCESS ||
+        graph_write_itl(session, (uint8 *)CURR_PAGE(session), page_size, *itl_id) != OG_SUCCESS) {
+        buf_leave_page(session, OG_FALSE);
+        log_atomic_op_end(session);
+        return OG_ERROR;
+    }
+    {
+        graph_vertex_page_header_t *header = graph_slot_header((uint8 *)CURR_PAGE(session), page_size);
+        uint16 offset = (uint16)(header->itl_offset + (uint32)(*itl_id) * sizeof(pcr_itl_t));
+        graph_log_page_bytes(session, physical, offset,
+            (uint8 *)CURR_PAGE(session) + offset, (uint16)sizeof(pcr_itl_t));
+        graph_log_page_bytes(session, physical, (uint16)((uint8 *)&header->itl_count - (uint8 *)CURR_PAGE(session)),
+            &header->itl_count, 1);
+    }
+    buf_leave_page(session, OG_TRUE);
+    log_atomic_op_end(session);
+    return log_flush(session, NULL, NULL, NULL, NULL);
 }
 
 static status_t graph_alloc_logged(graph_disk_seg_t *seg, uint32 logical, uint32 label_set_id, uint16 schema_layout_id,
@@ -1067,7 +1195,7 @@ static status_t graph_alloc_logged(graph_disk_seg_t *seg, uint32 logical, uint32
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "vertex page");
         return OG_ERROR;
     }
-    if (graph_choose_itl((uint8 *)CURR_PAGE(session), page_size, session->rm->xid, &itl_id) != OG_SUCCESS ||
+    if (graph_choose_itl(session, (uint8 *)CURR_PAGE(session), page_size, *physical, &itl_id) != OG_SUCCESS ||
         graph_slot_alloc((uint8 *)CURR_PAGE(session), page_size, slot_id, itl_id, label_set_id, schema_layout_id) !=
             OG_SUCCESS) {
         buf_leave_page(session, OG_FALSE);
@@ -1386,7 +1514,7 @@ status_t graph_get_vertex(knl_handle_t handle, const char *graph_name, graph_vid
     ret = memset_sp(view, sizeof(*view), 0, sizeof(*view));
     knl_securec_check(ret);
     if (graph_decode_vid(vid, &fields) != OG_SUCCESS) {
-        return OG_ERROR;
+        return OG_SUCCESS;
     }
     ret = memset_sp(&def, sizeof(def), 0, sizeof(def));
     knl_securec_check(ret);
@@ -1446,13 +1574,18 @@ status_t graph_get_vertex(knl_handle_t handle, const char *graph_name, graph_vid
     view->label_set_id = slot->meta.label_set_id;
     view->generation = slot->meta.generation;
     if ((slot->meta.flags & GRAPH_VERTEX_FLAG_ALLOCATED) == 0 || slot->meta.label_set_id == 0 ||
-        slot->meta.generation != fields.generation || slot->meta.itl_id >= header->itl_capacity) {
+        slot->meta.generation != fields.generation ||
+        (slot->meta.itl_id >= header->itl_capacity && slot->meta.itl_id != GRAPH_ITL_DETACHED)) {
         buf_leave_page(session, OG_FALSE);
         return OG_SUCCESS;
     }
-    itl = (pcr_itl_t *)((uint8 *)CURR_PAGE(session) + header->itl_offset +
-        (uint32)slot->meta.itl_id * sizeof(pcr_itl_t));
-    view->visible = graph_itl_visible(session, itl, query_scn);
+    if (slot->meta.itl_id == GRAPH_ITL_DETACHED) {
+        view->visible = 1;
+    } else {
+        itl = (pcr_itl_t *)((uint8 *)CURR_PAGE(session) + header->itl_offset +
+            (uint32)slot->meta.itl_id * sizeof(pcr_itl_t));
+        view->visible = graph_itl_visible(session, itl, query_scn);
+    }
     if ((slot->meta.flags & GRAPH_VERTEX_FLAG_HAS_PROPERTY_ROW) != 0) {
         view->has_prop = 1;
         view->prop_file = (uint16)slot->property_rowid.file;
@@ -1937,7 +2070,6 @@ status_t knl_graph_vertex_exec(knl_handle_t handle, graph_ddl_def_t *def)
     }
     if (def->vertex_op == GRAPH_VERTEX_OP_BIND) {
         OG_RETURN_IFERR(graph_bind_put(session->id, def->bind_name, def->bind_value));
-        OG_LOG_RUN_INF("GRAPH_VERTEX_BIND name=%s", def->bind_name);
         return OG_SUCCESS;
     }
     if (def->graph_name[0] == '\0') {

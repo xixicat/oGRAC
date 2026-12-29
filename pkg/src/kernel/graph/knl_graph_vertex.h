@@ -65,9 +65,11 @@ status_t graph_idmap_lookup(knl_handle_t session, const char *graph_name, uint32
     const char *schema, graph_vid_t *vid, bool32 *found, uint64 query_scn);
 status_t graph_get_vertex(knl_handle_t session, const char *graph_name, graph_vid_t vid, uint64 query_scn,
     const char *return_prop, graph_vertex_view_t *view);
+status_t graph_vertex_prepare_itl(knl_handle_t session, page_id_t physical, uint8 *itl_id);
 status_t graph_vertex_locate(knl_handle_t session, graph_ddl_def_t *def, graph_vid_t *vid, graph_vertex_view_t *view);
 status_t knl_graph_vertex_exec(knl_handle_t session, graph_ddl_def_t *def);
 status_t graph_bind_get(uint32 sid, const char *name, char *value, uint32 cap);
+void graph_bind_clear(uint32 sid);
 status_t graph_query_vertex_prop(knl_handle_t session, const char *schema, uint32 property_table_id, rowid_t rowid,
     const char *prop_name, uint64 query_scn, char *out, uint32 cap, bool32 *is_null);
 status_t graph_query_label_scan(knl_handle_t session, const char *schema, uint32 graph_id, uint32 label_id,

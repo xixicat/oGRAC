@@ -409,6 +409,54 @@ static status_t graph_find_label_row(knl_cursor_t *cursor, void *ctx, bool32 *do
     return OG_SUCCESS;
 }
 
+typedef struct st_graph_type_label_ctx {
+    uint32 graph_id;
+    uint32 label_set_id;
+    uint32 vertex_type_id;
+    bool32 found;
+} graph_type_label_ctx_t;
+
+static status_t graph_type_label_row(knl_cursor_t *cursor, void *ctx, bool32 *done)
+{
+    graph_type_label_ctx_t *find = (graph_type_label_ctx_t *)ctx;
+    uint32 status = graph_col_uint32(cursor, SYS_GRAPH_LABEL_COL_STATUS);
+    uint32 ordinal;
+    uint32 role;
+
+    if (graph_col_uint32(cursor, SYS_GRAPH_LABEL_COL_GRAPH_ID) != find->graph_id || status == GRAPH_OBJ_DROPPED) {
+        return OG_SUCCESS;
+    }
+    role = graph_col_uint32(cursor, SYS_GRAPH_LABEL_COL_LABEL_ROLE);
+    ordinal = graph_col_uint32(cursor, SYS_GRAPH_LABEL_COL_COMMON_ORDINAL);
+    if (role != GRAPH_LABEL_ROLE_TYPE || ordinal >= 31u) {
+        return OG_SUCCESS;
+    }
+    if ((find->label_set_id & (1u << ordinal)) == 0) {
+        return OG_SUCCESS;
+    }
+    find->vertex_type_id = graph_col_uint32(cursor, SYS_GRAPH_LABEL_COL_VERTEX_TYPE_ID);
+    find->found = OG_TRUE;
+    *done = OG_TRUE;
+    return OG_SUCCESS;
+}
+
+status_t graph_dc_type_of_label_set(knl_handle_t handle, uint32 graph_id, uint32 label_set_id, bool32 *found,
+    uint32 *vertex_type_id)
+{
+    graph_type_label_ctx_t ctx;
+
+    ctx.graph_id = graph_id;
+    ctx.label_set_id = label_set_id;
+    ctx.vertex_type_id = 0;
+    ctx.found = OG_FALSE;
+    *found = OG_FALSE;
+    *vertex_type_id = 0;
+    OG_RETURN_IFERR(graph_for_each_row((knl_session_t *)handle, SYS_GRAPH_LABEL_ID, OG_TRUE, graph_type_label_row, &ctx));
+    *found = ctx.found;
+    *vertex_type_id = ctx.vertex_type_id;
+    return OG_SUCCESS;
+}
+
 status_t graph_dc_find_label(knl_handle_t handle, uint32 graph_id, const char *name, bool32 include_dropped,
     bool32 *found, graph_label_ref_t *ref)
 {

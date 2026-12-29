@@ -32,6 +32,7 @@ extern "C" {
 #endif
 
 #define GRAPH_VERTEX_ITL_CAPACITY 8u
+#define GRAPH_ITL_DETACHED 0xFFu
 
 status_t graph_slot_format(uint8 *page, uint32 page_size, uint16 slot_size, uint8 itl_capacity,
     const graph_page_identity_t *identity);

@@ -98,6 +98,8 @@ status_t graph_dc_find_edge_types(knl_handle_t session, uint32 graph_id, const c
     graph_edge_type_ref_t *refs, uint32 capacity, uint32 *count);
 status_t graph_dc_find_label(knl_handle_t session, uint32 graph_id, const char *name, bool32 include_dropped,
     bool32 *found, graph_label_ref_t *ref);
+status_t graph_dc_type_of_label_set(knl_handle_t session, uint32 graph_id, uint32 label_set_id, bool32 *found,
+    uint32 *vertex_type_id);
 status_t graph_dc_get_layout(knl_handle_t session, uint32 graph_id, uint32 layout_id, bool32 *found,
     uint32 *slot_size, uint32 *status);
 status_t graph_dc_next_id(knl_handle_t session, uint32 table_id, uint32 id_column, bool32 filter_graph,

@@ -14,6 +14,7 @@ typedef struct st_cypher_lex {
 } cypher_lex_t;
 
 static status_t cypher_parse_expr(cypher_lex_t *lex, cypher_query_t *query, int32 *out);
+static status_t cypher_parse_cmp(cypher_lex_t *lex, cypher_query_t *query, int32 *out);
 static status_t cypher_parse_node(cypher_lex_t *lex, cypher_query_t *query, cypher_node_t *node);
 
 static void cypher_skip(cypher_lex_t *lex)
@@ -185,7 +186,7 @@ static int cypher_looks_like_pattern(cypher_lex_t *lex)
     return yes;
 }
 
-static status_t cypher_parse_rel(cypher_lex_t *lex, cypher_rel_t *rel)
+static status_t cypher_parse_rel(cypher_lex_t *lex, cypher_query_t *query, cypher_rel_t *rel)
 {
     memset(rel, 0, sizeof(*rel));
     rel->dir = 3;
@@ -270,24 +271,27 @@ static status_t cypher_parse_rel(cypher_lex_t *lex, cypher_rel_t *rel)
     }
     if (cypher_take(lex, '{')) {
         while (cypher_peek(lex) != '}') {
-            char skip_name[CYPHER_NAME];
-            OG_RETURN_IFERR(cypher_ident(lex, skip_name, sizeof(skip_name)));
+            int32 expr = -1;
+            if (rel->prop_count >= CYPHER_MAX_PROP) {
+                OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "too many properties");
+                return OG_ERROR;
+            }
+            OG_RETURN_IFERR(cypher_ident(lex, rel->prop_name[rel->prop_count], CYPHER_NAME));
             if (!cypher_take(lex, ':')) {
                 OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "':' expected");
                 return OG_ERROR;
             }
-            if (cypher_peek(lex) == '\'' || cypher_peek(lex) == '"') {
-                char tmp[CYPHER_TEXT];
-                OG_RETURN_IFERR(cypher_parse_string(lex, tmp, sizeof(tmp)));
-            } else if (cypher_peek(lex) == '$') {
-                char tmp[CYPHER_NAME];
-                lex->pos++;
-                OG_RETURN_IFERR(cypher_ident(lex, tmp, sizeof(tmp)));
-            } else {
-                while (cypher_peek(lex) != ',' && cypher_peek(lex) != '}' && cypher_peek(lex) != 0) {
-                    lex->pos++;
-                }
+            OG_RETURN_IFERR(cypher_parse_expr(lex, query, &expr));
+            rel->prop_expr[rel->prop_count] = expr;
+            rel->prop_is_param[rel->prop_count] = 0;
+            rel->prop_value[rel->prop_count][0] = '\0';
+            if (expr >= 0 && query->exprs[expr].kind == CYPHER_EXPR_LITERAL) {
+                snprintf(rel->prop_value[rel->prop_count], CYPHER_TEXT, "%s", query->exprs[expr].text);
+            } else if (expr >= 0 && query->exprs[expr].kind == CYPHER_EXPR_PARAM) {
+                rel->prop_is_param[rel->prop_count] = 1;
+                snprintf(rel->prop_value[rel->prop_count], CYPHER_TEXT, "%s", query->exprs[expr].text);
             }
+            rel->prop_count++;
             if (!cypher_take(lex, ',')) {
                 break;
             }
@@ -389,7 +393,7 @@ static status_t cypher_parse_pattern_q(cypher_lex_t *lex, cypher_query_t *query,
             OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "pattern too long");
             return OG_ERROR;
         }
-        OG_RETURN_IFERR(cypher_parse_rel(lex, &pattern->rels[pattern->rel_count]));
+        OG_RETURN_IFERR(cypher_parse_rel(lex, query, &pattern->rels[pattern->rel_count]));
         pattern->rel_count++;
         OG_RETURN_IFERR(cypher_parse_node(lex, query, &pattern->nodes[pattern->node_count]));
         pattern->node_count++;
@@ -992,14 +996,14 @@ static status_t cypher_parse_not(cypher_lex_t *lex, cypher_query_t *query, int32
         *out = id;
         return OG_SUCCESS;
     }
-    return cypher_parse_primary(lex, query, out);
+    return cypher_parse_cmp(lex, query, out);
 }
 
 static status_t cypher_parse_mul(cypher_lex_t *lex, cypher_query_t *query, int32 *out)
 {
     int32 left = -1;
 
-    OG_RETURN_IFERR(cypher_parse_not(lex, query, &left));
+    OG_RETURN_IFERR(cypher_parse_primary(lex, query, &left));
     for (;;) {
         uint8 kind = 0;
         int32 right = -1;
@@ -1013,7 +1017,7 @@ static status_t cypher_parse_mul(cypher_lex_t *lex, cypher_query_t *query, int32
         } else {
             break;
         }
-        OG_RETURN_IFERR(cypher_parse_not(lex, query, &right));
+        OG_RETURN_IFERR(cypher_parse_primary(lex, query, &right));
         id = cypher_new_expr(query);
         if (id < 0) {
             return OG_ERROR;
@@ -1178,11 +1182,11 @@ static status_t cypher_parse_and(cypher_lex_t *lex, cypher_query_t *query, int32
 {
     int32 left = -1;
 
-    OG_RETURN_IFERR(cypher_parse_cmp(lex, query, &left));
+    OG_RETURN_IFERR(cypher_parse_not(lex, query, &left));
     while (cypher_try_word(lex, "AND")) {
         int32 right = -1;
         int32 id;
-        OG_RETURN_IFERR(cypher_parse_cmp(lex, query, &right));
+        OG_RETURN_IFERR(cypher_parse_not(lex, query, &right));
         id = cypher_new_expr(query);
         if (id < 0) {
             return OG_ERROR;

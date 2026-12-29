@@ -155,6 +155,11 @@ typedef struct st_cypher_rel {
     uint32 edge_type_ids[GRAPH_EDGE_TYPE_CAP];
     uint16 schema_layout_ids[GRAPH_EDGE_TYPE_CAP];
     uint32 edge_type_count;
+    char prop_name[CYPHER_MAX_PROP][CYPHER_NAME];
+    char prop_value[CYPHER_MAX_PROP][CYPHER_TEXT];
+    uint8 prop_is_param[CYPHER_MAX_PROP];
+    int32 prop_expr[CYPHER_MAX_PROP];
+    uint32 prop_count;
 } cypher_rel_t;
 
 typedef struct st_cypher_pattern {
@@ -226,6 +231,9 @@ typedef struct st_cypher_query {
     char *cells;
     uint8 *nulls;
     char col_name[CYPHER_MAX_COL][CYPHER_NAME];
+    char **list_bufs;
+    uint32 list_buf_count;
+    uint32 list_buf_cap;
 } cypher_query_t;
 
 bool32 cypher_is_legacy_match(const char *sql, uint32 len);

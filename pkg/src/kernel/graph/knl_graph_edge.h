@@ -15,6 +15,8 @@ status_t graph_query_neighbors(knl_handle_t session, const char *graph_name, con
 status_t graph_query_edge_prop(knl_handle_t session, const char *graph_name, const char *schema, uint32 graph_id,
     uint32 edge_type, uint32 virtual_partitions, uint64 eid, const char *prop_name, uint64 query_scn, char *out,
     uint32 cap, bool32 *is_null);
+status_t graph_query_edge_ends(knl_handle_t session, const char *graph_name, uint32 virtual_partitions, uint64 eid,
+    uint64 query_scn, graph_vid_t *src_vid, graph_vid_t *dst_vid, bool32 *found);
 
 #ifdef __cplusplus
 }
