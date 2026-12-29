@@ -92,6 +92,8 @@ status_t graph_dc_find_vertex_type(knl_handle_t session, uint32 graph_id, const 
     bool32 *found, graph_vertex_type_ref_t *ref);
 status_t graph_dc_find_vertex_type_id(knl_handle_t session, uint32 graph_id, uint32 vertex_type_id,
     bool32 *found, graph_vertex_type_ref_t *ref);
+status_t graph_dc_vertex_type_name(knl_handle_t session, uint32 graph_id, uint32 vertex_type_id, char *name,
+    uint32 cap);
 status_t graph_dc_find_edge_types(knl_handle_t session, uint32 graph_id, const char *name, bool32 include_dropped,
     graph_edge_type_ref_t *refs, uint32 capacity, uint32 *count);
 status_t graph_dc_find_label(knl_handle_t session, uint32 graph_id, const char *name, bool32 include_dropped,

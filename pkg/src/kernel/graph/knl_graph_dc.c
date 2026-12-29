@@ -257,6 +257,60 @@ status_t graph_dc_find_vertex_type_id(knl_handle_t handle, uint32 graph_id, uint
     return OG_SUCCESS;
 }
 
+typedef struct st_graph_type_name_ctx {
+    uint32 graph_id;
+    uint32 vertex_type_id;
+    bool32 found;
+    char *name;
+    uint32 cap;
+} graph_type_name_ctx_t;
+
+static status_t graph_type_name_row(knl_cursor_t *cursor, void *ctx, bool32 *done)
+{
+    graph_type_name_ctx_t *find = (graph_type_name_ctx_t *)ctx;
+    uint32 status = graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_STATUS);
+    text_t text;
+    errno_t err;
+
+    if (graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_GRAPH_ID) != find->graph_id ||
+        graph_col_uint32(cursor, SYS_GRAPH_VERTEX_TYPE_COL_VERTEX_TYPE_ID) != find->vertex_type_id) {
+        return OG_SUCCESS;
+    }
+    if (status == GRAPH_OBJ_DROPPED) {
+        return OG_SUCCESS;
+    }
+    text.str = CURSOR_COLUMN_DATA(cursor, SYS_GRAPH_VERTEX_TYPE_COL_NAME);
+    text.len = CURSOR_COLUMN_SIZE(cursor, SYS_GRAPH_VERTEX_TYPE_COL_NAME);
+    err = memset_s(find->name, find->cap, 0, find->cap);
+    knl_securec_check(err);
+    if (text.len > 0 && text.len < find->cap) {
+        err = memcpy_s(find->name, find->cap, text.str, text.len);
+        knl_securec_check(err);
+    }
+    find->found = OG_TRUE;
+    *done = OG_TRUE;
+    return OG_SUCCESS;
+}
+
+status_t graph_dc_vertex_type_name(knl_handle_t handle, uint32 graph_id, uint32 vertex_type_id, char *name,
+    uint32 cap)
+{
+    graph_type_name_ctx_t ctx;
+
+    if (name == NULL || cap == 0) {
+        return OG_ERROR;
+    }
+    name[0] = '\0';
+    ctx.graph_id = graph_id;
+    ctx.vertex_type_id = vertex_type_id;
+    ctx.found = OG_FALSE;
+    ctx.name = name;
+    ctx.cap = cap;
+    OG_RETURN_IFERR(graph_for_each_row((knl_session_t *)handle, SYS_GRAPH_VERTEX_TYPE_ID, OG_TRUE,
+        graph_type_name_row, &ctx));
+    return ctx.found ? OG_SUCCESS : OG_ERROR;
+}
+
 typedef struct st_graph_find_edge_ctx {
     uint32 graph_id;
     const char *name;

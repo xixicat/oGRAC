@@ -1050,7 +1050,10 @@ status_t sql_parse_ddl(sql_stmt_t *stmt, word_t *leader_word)
     OG_RETURN_IFERR(sql_alloc_context(stmt));
     OG_RETURN_IFERR(sql_create_list(stmt, &stmt->context->ref_objects));
 
-    if (cm_text_str_equal_ins(&leader_word->text.value, "MATCH")) {
+    if (cm_text_str_equal_ins(&leader_word->text.value, "MATCH") ||
+        cm_text_str_equal_ins(&leader_word->text.value, "OPTIONAL") ||
+        cm_text_str_equal_ins(&leader_word->text.value, "UNWIND") ||
+        cm_text_str_equal_ins(&leader_word->text.value, "RETURN")) {
         status = sql_parse_match_vertex(stmt);
     } else switch (key_wid) {
         case KEY_WORD_CREATE:

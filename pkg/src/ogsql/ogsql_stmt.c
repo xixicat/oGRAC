@@ -1311,7 +1311,7 @@ status_t sql_execute(sql_stmt_t *stmt)
         ((graph_ddl_def_t *)stmt->context->entry)->vertex_op == GRAPH_VERTEX_OP_QUERY) {
         graph_ddl_def_t *graph_def = (graph_ddl_def_t *)stmt->context->entry;
         cypher_query_t *query = (cypher_query_t *)graph_def->cypher_query;
-        char plan[256];
+        char plan[1024];
         text_t line;
         bool32 full = OG_FALSE;
         status = cypher_run_statement(stmt);

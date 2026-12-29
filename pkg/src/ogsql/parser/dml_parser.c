@@ -1645,7 +1645,10 @@ status_t ogsql_parse_explain_sql(sql_stmt_t *stmt, word_t *leader_word)
     if (lang_type == LANG_DML) {
         status = sql_parse_dml(stmt, leader_word);
     } else if (lang_type == LANG_DDL && leader_word->text.str != NULL &&
-        cm_text_str_equal_ins(&leader_word->text.value, "MATCH")) {
+        (cm_text_str_equal_ins(&leader_word->text.value, "MATCH") ||
+         cm_text_str_equal_ins(&leader_word->text.value, "OPTIONAL") ||
+         cm_text_str_equal_ins(&leader_word->text.value, "UNWIND") ||
+         cm_text_str_equal_ins(&leader_word->text.value, "RETURN"))) {
         OG_RETURN_IFERR(sql_alloc_context(stmt));
         status = sql_parse_match_vertex(stmt);
         if (status == OG_SUCCESS) {
