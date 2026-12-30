@@ -28,6 +28,7 @@ typedef struct st_graph_expand_req {
     uint8 max_hops;
     uint8 unbounded;
     uint64 query_scn;
+    graph_adj_filter_t filter;
 } graph_expand_req_t;
 
 typedef struct st_graph_expand_hit {

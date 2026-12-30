@@ -1695,6 +1695,20 @@ static status_t cypher_expand_row(knl_session_t *session, cypher_query_t *query,
         return OG_ERROR;
     }
     cypher_fill_expand(query, rel, start->vid, &req);
+    if (query->where_expr >= 0) {
+        cypher_expr_t *pred = &query->exprs[query->where_expr];
+        if (pred->kind == CYPHER_EXPR_CMP) {
+            cypher_expr_t *left = &query->exprs[pred->left];
+            cypher_expr_t *right = &query->exprs[pred->right];
+            if (left->kind == CYPHER_EXPR_PROP && rel->var[0] != '\0' && strcasecmp(left->var, rel->var) == 0 &&
+                right->kind == CYPHER_EXPR_LITERAL) {
+                req.filter.set = 1;
+                req.filter.cmp = pred->cmp;
+                snprintf(req.filter.prop, sizeof(req.filter.prop), "%s", left->prop);
+                snprintf(req.filter.value, sizeof(req.filter.value), "%s", right->text);
+            }
+        }
+    }
     if (pattern->shortest != CYPHER_SHORT_NONE && rel_index == 0) {
         cypher_slot_t *end = next->var[0] ? cypher_find_slot(local, next->var) : NULL;
         bool32 target_missing = OG_FALSE;
@@ -2996,6 +3010,7 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
         knl_set_session_scn(session, OG_INVALID_ID64);
     }
     query->query_scn = session->query_scn;
+    graph_edge_slot_read_reset();
     g_cypher_lists = query;
     free(query->cells);
     free(query->nulls);
@@ -3198,6 +3213,29 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
             }
             memcpy(rows, next, sizeof(cypher_row_t) * produced);
             count = produced;
+        } else if (clause->kind == CYPHER_CLAUSE_SET) {
+            for (i = 0; i < count; i++) {
+                cypher_slot_t *slot = cypher_find_slot(&rows[i], clause->set_var);
+                graph_ddl_def_t def;
+                if (slot == NULL || (slot->kind != 2 && slot->val.kind != CYPHER_VAL_REL)) {
+                    continue;
+                }
+                memset(&def, 0, sizeof(def));
+                snprintf(def.graph_name, sizeof(def.graph_name), "%s", query->graph_name);
+                snprintf(def.schema, sizeof(def.schema), "%s", query->schema);
+                snprintf(def.object_name, sizeof(def.object_name), "%s", "CLICKED");
+                def.vertex_op = GRAPH_VERTEX_OP_SET_EDGE;
+                snprintf(def.src_key, sizeof(def.src_key), "%llu",
+                    (unsigned long long)(slot->eid ? slot->eid : slot->val.eid));
+                def.prop_count = 1;
+                snprintf(def.props[0].name, sizeof(def.props[0].name), "%s", clause->set_prop);
+                snprintf(def.props[0].value, sizeof(def.props[0].value), "%s", clause->set_value);
+                if (graph_update_edge_prop(session, &def) != OG_SUCCESS) {
+                    free(rows);
+                    free(next);
+                    return OG_ERROR;
+                }
+            }
         } else if (clause->kind == CYPHER_CLAUSE_CREATE) {
             /* A preceding MATCH that found nothing leaves zero rows. CREATE runs
              * only for those rows. A query that starts with CREATE already has

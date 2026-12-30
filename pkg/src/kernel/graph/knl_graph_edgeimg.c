@@ -11,7 +11,8 @@ static int graph_edge_ready(uint8 *page, uint32 page_size, graph_edge_page_heade
         return 0;
     }
     got = (graph_edge_page_header_t *)(page + GRAPH_PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
-    if (got->edge_format_version != GRAPH_FORMAT_VERSION_V1 || got->slots_per_page == 0 || got->slot_size != 40) {
+    if (got->edge_format_version != GRAPH_FORMAT_VERSION_V1 || got->slots_per_page == 0 ||
+        (got->slot_size != 40 && got->slot_size != 48 && got->slot_size != 56 && got->slot_size != 64)) {
         return 0;
     }
     *header = got;
@@ -63,14 +64,17 @@ static int graph_edge_bit(const uint8 *page, graph_edge_page_header_t *header, u
 }
 
 status_t graph_edge_format(uint8 *page, uint32 page_size, uint32 edge_type_id, uint16 schema_layout_id,
-    const graph_page_identity_t *identity)
+    uint16 slot_size, const graph_page_identity_t *identity)
 {
     graph_fixed_page_layout_t layout;
     graph_edge_page_header_t *header = NULL;
     graph_page_identity_t *stored = NULL;
 
+    if (slot_size == 0) {
+        slot_size = 40;
+    }
     if (page == NULL || identity == NULL ||
-        graph_layout_edge_page(page_size, 40, GRAPH_EDGE_ITL_CAPACITY, &layout) != OG_SUCCESS) {
+        graph_layout_edge_page(page_size, slot_size, GRAPH_EDGE_ITL_CAPACITY, &layout) != OG_SUCCESS) {
         return OG_ERROR;
     }
     memset(page, 0, page_size);

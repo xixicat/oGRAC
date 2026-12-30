@@ -93,7 +93,8 @@ enum {
     CYPHER_CLAUSE_WITH,
     CYPHER_CLAUSE_UNWIND,
     CYPHER_CLAUSE_CREATE,
-    CYPHER_CLAUSE_RETURN
+    CYPHER_CLAUSE_RETURN,
+    CYPHER_CLAUSE_SET
 };
 
 enum {
@@ -193,6 +194,9 @@ typedef struct st_cypher_clause {
     int32 where_expr;
     int32 unwind_expr;
     char unwind_alias[CYPHER_NAME];
+    char set_var[CYPHER_NAME];
+    char set_prop[CYPHER_NAME];
+    char set_value[CYPHER_TEXT];
     uint32 ret_count;
     cypher_ret_t rets[CYPHER_MAX_RET];
     uint32 order_count;

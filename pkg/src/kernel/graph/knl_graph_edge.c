@@ -1,5 +1,6 @@
 #include "knl_graph_edge.h"
 
+#include "knl_graph_inline.h"
 #include "knl_graph_edgeimg.h"
 #include "knl_graph_freedir.h"
 #include "knl_graph_packed.h"
@@ -18,11 +19,13 @@
 #include "cm_row.h"
 #include "cm_error.h"
 #include "cm_text.h"
+#include "cm_date.h"
 #include "dml_defs.h"
 #include "xact_defs.h"
 #include "knl_buffer.h"
 #include "knl_log.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +33,45 @@
 #define GRAPH_EDGE_DIR_OUT 1u
 #define GRAPH_EDGE_DIR_IN 2u
 #define GRAPH_EDGE_DIR_BOTH 3u
+
+static const char *edge_prop(const graph_ddl_def_t *def, const char *name);
+
+typedef struct st_edge_put {
+    uint16 entry_size;
+    uint8 payload[16];
+    uint16 payload_len;
+    uint8 payload_bytes;
+    uint8 ordered;
+    uint8 sort_desc;
+    uint8 sort_width;
+    int64 sort_key;
+    uint16 sort_state;
+} edge_put_t;
+
+static uint32 g_graph_edge_slot_reads = 0;
+
+typedef struct st_edge_inline_rt {
+    graph_layout_ref_t layout;
+    graph_inline_proj_t edge[8];
+    graph_inline_proj_t out[8];
+    graph_inline_proj_t in[8];
+    uint32 edge_n;
+    uint32 out_n;
+    uint32 in_n;
+    uint16 slot_size;
+    uint16 out_entry;
+    uint16 in_entry;
+} edge_inline_rt_t;
+
+uint32 graph_edge_slot_read_count(void)
+{
+    return g_graph_edge_slot_reads;
+}
+
+void graph_edge_slot_read_reset(void)
+{
+    g_graph_edge_slot_reads = 0;
+}
 
 typedef struct st_graph_span {
     uint16 offset;
@@ -682,8 +724,211 @@ static status_t edge_push_bucket(graph_disk_seg_t *seg, uint16 schema, uint16 sl
     return log_flush(session, NULL, NULL, NULL, NULL);
 }
 
+static status_t edge_load_inline(knl_session_t *session, uint32 graph_id, uint16 schema, edge_inline_rt_t *rt)
+{
+    bool32 found = OG_FALSE;
+
+    memset(rt, 0, sizeof(*rt));
+    rt->slot_size = 40;
+    rt->out_entry = GRAPH_ENTRY_SIZE_16;
+    rt->in_entry = GRAPH_ENTRY_SIZE_16;
+    if (graph_dc_get_layout_ref(session, graph_id, schema, &found, &rt->layout) != OG_SUCCESS || !found) {
+        return OG_SUCCESS;
+    }
+    if (rt->layout.slot_size == 40 || rt->layout.slot_size == 48 || rt->layout.slot_size == 56 ||
+        rt->layout.slot_size == 64) {
+        rt->slot_size = (uint16)rt->layout.slot_size;
+    }
+    rt->out_entry = graph_entry_size_of_payload((uint8)rt->layout.out_inline_bytes);
+    rt->in_entry = graph_entry_size_of_payload((uint8)rt->layout.in_inline_bytes);
+    if (rt->out_entry == 0) {
+        rt->out_entry = GRAPH_ENTRY_SIZE_16;
+    }
+    if (rt->in_entry == 0) {
+        rt->in_entry = GRAPH_ENTRY_SIZE_16;
+    }
+    (void)graph_dc_load_inline_proj(session, graph_id, schema, GRAPH_INLINE_DIR_EDGE, rt->edge, 8, &rt->edge_n);
+    (void)graph_dc_load_inline_proj(session, graph_id, schema, GRAPH_INLINE_DIR_OUT, rt->out, 8, &rt->out_n);
+    (void)graph_dc_load_inline_proj(session, graph_id, schema, GRAPH_INLINE_DIR_IN, rt->in, 8, &rt->in_n);
+    return OG_SUCCESS;
+}
+
+static status_t edge_encode_proj(const graph_inline_proj_t *proj, uint32 count, const graph_ddl_def_t *def,
+    uint16 *bitmap, uint8 *values, uint16 cap, uint16 *written)
+{
+    uint8 states[8];
+    uint8 packed_values[8 * GRAPH_INLINE_VALUE_MAX];
+    uint32 i;
+
+    *bitmap = 0;
+    memset(states, 0, sizeof(states));
+    memset(packed_values, 0, sizeof(packed_values));
+    for (i = 0; i < count; i++) {
+        const char *text = edge_prop(def, proj[i].property_name);
+        uint16 state = GRAPH_INLINE_STATE_NULL;
+        uint8 *out = packed_values + i * GRAPH_INLINE_VALUE_MAX;
+
+        if (proj[i].target_type == GRAPH_INLINE_HASH32) {
+            uint8 canon[256];
+            uint32 used = 0;
+            uint32 p;
+            uint32 hash;
+            for (p = 0; p < def->prop_count; p++) {
+                const char *val = def->props[p].value;
+                if (graph_hash32_append(canon, sizeof(canon), &used, 1, val == NULL || val[0] == '\0',
+                    (const uint8 *)val, val == NULL ? 0 : (uint32)strlen(val)) != OG_SUCCESS) {
+                    return OG_ERROR;
+                }
+            }
+            hash = graph_hash32_bytes(canon, used);
+            memcpy(out, &hash, sizeof(hash));
+            states[i] = GRAPH_INLINE_STATE_VALID;
+        } else if (text == NULL) {
+            states[i] = GRAPH_INLINE_STATE_NULL;
+        } else if (proj[i].target_type == GRAPH_INLINE_FP32 || proj[i].target_type == GRAPH_INLINE_FP64) {
+            if (graph_inline_encode_fp(proj[i].target_type, strtod(text, NULL), 0, proj[i].overflow, out,
+                proj[i].encoded_width, &state) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            states[i] = (uint8)state;
+        } else if (proj[i].target_type == GRAPH_INLINE_TIME32 || proj[i].target_type == GRAPH_INLINE_TIME64) {
+            int64 unix_us = 0;
+            if (graph_inline_parse_time_us(text, &unix_us) != OG_SUCCESS ||
+                graph_inline_time_encode(proj[i].target_type, unix_us, proj[i].base_time_us, proj[i].unit,
+                    proj[i].overflow, out, proj[i].encoded_width, &state) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            states[i] = (uint8)state;
+        } else {
+            if (graph_inline_encode_int(proj[i].target_type, (int64)strtoll(text, NULL, 10), proj[i].base_int,
+                proj[i].overflow, out, proj[i].encoded_width, &state) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            states[i] = (uint8)state;
+        }
+        *bitmap = graph_inline_state_set(*bitmap, (uint8)i, states[i]);
+    }
+    return graph_inline_pack_values(proj, (uint8)count, states, packed_values, values, cap, written);
+}
+
+static void edge_dir_payload(const graph_inline_proj_t *proj, uint32 count, uint16 bitmap, const uint8 *values,
+    uint16 value_len, uint8 payload_bytes, uint8 *payload)
+{
+    memset(payload, 0, 16);
+    if (payload_bytes == 0) {
+        return;
+    }
+    memcpy(payload, &bitmap, sizeof(bitmap));
+    if (value_len > 0) {
+        uint16 n = value_len;
+        if (n > (uint16)(payload_bytes - 2)) {
+            n = (uint16)(payload_bytes - 2);
+        }
+        memcpy(payload + 2, values, n);
+    }
+    (void)proj;
+    (void)count;
+}
+
+static int64 edge_sort_key_of(const graph_inline_proj_t *proj, uint32 count, uint8 sort_ordinal, uint16 bitmap,
+    const uint8 *values, uint16 value_len, uint16 *state)
+{
+    uint8 ordinal;
+    uint8 raw[GRAPH_INLINE_VALUE_MAX];
+    int64 decoded = 0;
+
+    *state = GRAPH_INLINE_STATE_VALID;
+    if ((sort_ordinal & 0x80u) == 0 || count == 0) {
+        return 0;
+    }
+    ordinal = (uint8)(sort_ordinal & 0x7u);
+    if (ordinal >= count) {
+        return 0;
+    }
+    if (graph_inline_unpack_value(proj, (uint8)count, ordinal, bitmap, values, value_len, raw, sizeof(raw), state) !=
+        OG_SUCCESS) {
+        return 0;
+    }
+    if (*state != GRAPH_INLINE_STATE_VALID) {
+        return 0;
+    }
+    if (proj[ordinal].target_type == GRAPH_INLINE_TIME32 || proj[ordinal].target_type == GRAPH_INLINE_TIME64) {
+        (void)graph_inline_time_decode(proj[ordinal].target_type, raw, proj[ordinal].encoded_width,
+            proj[ordinal].base_time_us, proj[ordinal].unit, &decoded);
+        return decoded;
+    }
+    (void)graph_inline_decode_int(proj[ordinal].target_type, raw, proj[ordinal].encoded_width, proj[ordinal].base_int,
+        &decoded);
+    return decoded;
+}
+
+static status_t edge_fill_put(const edge_inline_rt_t *rt, uint8 direction, const graph_ddl_def_t *def, edge_put_t *put)
+{
+    const graph_inline_proj_t *proj = direction == GRAPH_ADJ_DIR_IN ? rt->in : rt->out;
+    uint32 count = direction == GRAPH_ADJ_DIR_IN ? rt->in_n : rt->out_n;
+    uint16 bitmap = 0;
+    uint8 values[24];
+    uint16 written = 0;
+    uint8 sort_ordinal = direction == GRAPH_ADJ_DIR_IN ? (uint8)rt->layout.in_sort_ordinal :
+        (uint8)rt->layout.out_sort_ordinal;
+
+    memset(put, 0, sizeof(*put));
+    put->entry_size = direction == GRAPH_ADJ_DIR_IN ? rt->in_entry : rt->out_entry;
+    put->payload_bytes = put->entry_size > GRAPH_ENTRY_SIZE_16 ? (uint8)(put->entry_size - GRAPH_ENTRY_SIZE_16) : 0;
+    put->sort_desc = direction == GRAPH_ADJ_DIR_IN ? (uint8)rt->layout.in_sort_desc : (uint8)rt->layout.out_sort_desc;
+    put->ordered = (sort_ordinal & 0x80u) != 0;
+    if (count == 0 || put->payload_bytes == 0) {
+        return OG_SUCCESS;
+    }
+    if (edge_encode_proj(proj, count, def, &bitmap, values, sizeof(values), &written) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    edge_dir_payload(proj, count, bitmap, values, written, put->payload_bytes, put->payload);
+    put->payload_len = put->payload_bytes;
+    put->sort_state = GRAPH_INLINE_STATE_VALID;
+    if (put->ordered) {
+        uint8 ordinal = (uint8)(sort_ordinal & 0x7u);
+        put->sort_width = ordinal < count ? proj[ordinal].encoded_width : 4;
+        put->sort_key = edge_sort_key_of(proj, count, sort_ordinal, bitmap, values, written, &put->sort_state);
+    }
+    return OG_SUCCESS;
+}
+
+static status_t edge_write_inline(knl_session_t *session, page_id_t physical, uint16 slot_id, const uint8 *values,
+    uint16 value_len)
+{
+    uint8 *before = NULL;
+    uint8 *after = NULL;
+    uint8 *slot = NULL;
+    graph_edge_page_header_t *header = NULL;
+    status_t status;
+
+    if (value_len == 0) {
+        return OG_SUCCESS;
+    }
+    CM_SAVE_STACK(session->stack);
+    before = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+    after = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+    if (before == NULL || after == NULL || edge_read_copy(session, physical, before, PAGE_TYPE_GRAPH_EDGE) !=
+        OG_SUCCESS) {
+        CM_RESTORE_STACK(session->stack);
+        return OG_ERROR;
+    }
+    memcpy(after, before, DEFAULT_PAGE_SIZE(session));
+    header = graph_edge_header(after, DEFAULT_PAGE_SIZE(session));
+    slot = graph_edge_slot_bytes(after, DEFAULT_PAGE_SIZE(session), slot_id);
+    if (header == NULL || slot == NULL || header->slot_size < 40 + value_len) {
+        CM_RESTORE_STACK(session->stack);
+        return OG_ERROR;
+    }
+    memcpy(slot + 40, values, value_len);
+    status = edge_publish(session, physical, before, after);
+    CM_RESTORE_STACK(session->stack);
+    return status;
+}
+
 static status_t edge_format_edge_page(graph_disk_seg_t *seg, uint32 logical, page_id_t physical, uint32 edge_type,
-    uint16 schema)
+    uint16 schema, uint16 slot_size)
 {
     knl_session_t *session = seg->session;
     uint8 *image = NULL;
@@ -699,7 +944,7 @@ static status_t edge_format_edge_page(graph_disk_seg_t *seg, uint32 logical, pag
         return OG_ERROR;
     }
     edge_fill_identity(&identity, seg, logical);
-    status = graph_edge_format(image, DEFAULT_PAGE_SIZE(session), edge_type, schema, &identity);
+    status = graph_edge_format(image, DEFAULT_PAGE_SIZE(session), edge_type, schema, slot_size, &identity);
     header = graph_edge_header(image, DEFAULT_PAGE_SIZE(session));
     if (status != OG_SUCCESS || header == NULL) {
         CM_RESTORE_STACK(session->stack);
@@ -916,16 +1161,19 @@ static status_t edge_alloc_on_page(knl_session_t *session, page_id_t physical, g
     return log_flush(session, NULL, NULL, NULL, NULL);
 }
 
-static status_t edge_take_canonical(graph_disk_seg_t *seg, uint32 edge_type, uint16 schema, graph_vid_t src,
-    graph_vid_t dst, uint32 *logical, page_id_t *physical, uint16 *slot_id)
+static status_t edge_take_canonical(graph_disk_seg_t *seg, uint32 edge_type, uint16 schema, uint16 slot_size,
+    graph_vid_t src, graph_vid_t dst, uint32 *logical, page_id_t *physical, uint16 *slot_id)
 {
     int bucket;
     uint16 slots = 0;
     uint16 used = 0;
     status_t status = OG_ERROR;
 
+    if (slot_size == 0) {
+        slot_size = 40;
+    }
     for (bucket = 3; bucket >= 0; bucket--) {
-        status = edge_pop_bucket(seg, schema, 40, bucket, logical, physical);
+        status = edge_pop_bucket(seg, schema, slot_size, bucket, logical, physical);
         if (status == OG_SUCCESS && *logical == 0) {
             status = OG_ERROR;
         }
@@ -941,7 +1189,7 @@ static status_t edge_take_canonical(graph_disk_seg_t *seg, uint32 edge_type, uin
             return OG_ERROR;
         }
         OG_RETURN_IFERR(edge_map(seg, *logical, physical));
-        OG_RETURN_IFERR(edge_format_edge_page(seg, *logical, *physical, edge_type, schema));
+        OG_RETURN_IFERR(edge_format_edge_page(seg, *logical, *physical, edge_type, schema, slot_size));
     }
     status = edge_alloc_on_page(seg->session, *physical, src, dst, slot_id);
     if (status == OG_EAGAIN) {
@@ -952,7 +1200,7 @@ static status_t edge_take_canonical(graph_disk_seg_t *seg, uint32 edge_type, uin
             return OG_ERROR;
         }
         OG_RETURN_IFERR(edge_map(seg, *logical, physical));
-        OG_RETURN_IFERR(edge_format_edge_page(seg, *logical, *physical, edge_type, schema));
+        OG_RETURN_IFERR(edge_format_edge_page(seg, *logical, *physical, edge_type, schema, slot_size));
         status = edge_alloc_on_page(seg->session, *physical, src, dst, slot_id);
     }
     OG_RETURN_IFERR(status);
@@ -970,7 +1218,7 @@ static status_t edge_take_canonical(graph_disk_seg_t *seg, uint32 edge_type, uin
     }
     bucket = graph_edge_free_bucket(slots, used);
     if (bucket >= 0) {
-        (void)edge_push_bucket(seg, schema, 40, bucket, *logical, *physical, GRAPH_EDGE_F_IN_FREE);
+        (void)edge_push_bucket(seg, schema, slot_size, bucket, *logical, *physical, GRAPH_EDGE_F_IN_FREE);
     }
     return OG_SUCCESS;
 }
@@ -1044,7 +1292,8 @@ static int edge_itl_visible(knl_session_t *session, pcr_itl_t *itl)
 }
 
 static status_t edge_mutate_shared(knl_session_t *session, page_id_t physical, graph_vid_t owner, uint32 edge_type,
-    uint16 schema, graph_vid_t neighbor, graph_eid_t eid, uint16 *object_slot, uint16 *generation)
+    uint16 schema, graph_vid_t neighbor, graph_eid_t eid, const edge_put_t *put, uint16 *object_slot,
+    uint16 *generation)
 {
     uint32 page_size = DEFAULT_PAGE_SIZE(session);
     uint8 *before = NULL;
@@ -1067,7 +1316,12 @@ static status_t edge_mutate_shared(knl_session_t *session, page_id_t physical, g
         return OG_ERROR;
     }
     memcpy(after, before, page_size);
-    status = graph_packed_put(after, page_size, owner, edge_type, schema, neighbor, eid, object_slot);
+    if (put != NULL && put->entry_size > GRAPH_ENTRY_SIZE_16) {
+        status = graph_packed_put_ex(after, page_size, owner, edge_type, schema, neighbor, eid, put->entry_size,
+            put->payload, put->payload_len, put->ordered ? 0x80 : 0, put->sort_desc, object_slot);
+    } else {
+        status = graph_packed_put(after, page_size, owner, edge_type, schema, neighbor, eid, object_slot);
+    }
     if (status != OG_SUCCESS) {
         CM_RESTORE_STACK(session->stack);
         if (status == OG_EAGAIN) {
@@ -1650,7 +1904,7 @@ static status_t edge_format_then_publish(graph_disk_seg_t *seg, uint32 logical, 
 
 static status_t edge_promote(knl_session_t *session, graph_ddl_def_t *def, graph_disk_seg_t *dir_seg, graph_vid_t owner,
     uint8 direction, uint32 edge_type, uint16 schema, graph_vid_t neighbor, graph_eid_t eid, page_id_t vertex_page,
-    uint16 vertex_slot, const graph_vertex_slot_0_t *vertex)
+    uint16 vertex_slot, const graph_vertex_slot_0_t *vertex, const edge_put_t *put)
 {
     graph_adj_descriptor_t desc = direction == GRAPH_ADJ_DIR_IN ? vertex->in_adj : vertex->out_adj;
     graph_disk_seg_t data_seg;
@@ -1708,8 +1962,10 @@ static status_t edge_promote(knl_session_t *session, graph_ddl_def_t *def, graph
         dir_id.segment_kind = GRAPH_SEG_ADJ_DIRECTORY;
         edge_fill_identity(&data_id, &data_seg, data_logical);
         data_id.segment_kind = GRAPH_SEG_ADJ_DATA;
-        status = graph_promote_image(packed, DEFAULT_PAGE_SIZE(session), owner, direction, edge_type, schema, neighbor,
-            eid, dir, DEFAULT_PAGE_SIZE(session), &dir_id, packed_count >= GRAPH_PACKED_MAX_ENTRIES ? data : NULL,
+        status = graph_promote_image_ex(packed, DEFAULT_PAGE_SIZE(session), owner, direction, edge_type, schema, neighbor,
+            eid, put == NULL ? NULL : put->payload, put == NULL ? 0 : put->payload_len, put == NULL ? 0 : put->ordered,
+            put == NULL ? 0 : put->sort_desc, put == NULL ? 0 : put->sort_key, put == NULL ? 0 : put->sort_width, dir,
+            DEFAULT_PAGE_SIZE(session), &dir_id, packed_count >= GRAPH_PACKED_MAX_ENTRIES ? data : NULL,
             DEFAULT_PAGE_SIZE(session), &data_id, &root);
         if (status != OG_SUCCESS) {
             CM_RESTORE_STACK(session->stack);
@@ -1734,7 +1990,7 @@ static status_t edge_promote(knl_session_t *session, graph_ddl_def_t *def, graph
 
 static status_t edge_data_append_chain(knl_session_t *session, graph_disk_seg_t *data_seg, graph_vid_t owner,
     uint8 direction, uint32 edge_type, uint16 schema, uint32 directory_version, uint32 first_logical,
-    graph_vid_t neighbor, graph_eid_t eid)
+    graph_vid_t neighbor, graph_eid_t eid, const edge_put_t *put)
 {
     uint32 logical = first_logical;
     uint32 seen[GRAPH_EXCL_CHAIN_CAP];
@@ -1769,10 +2025,9 @@ static status_t edge_data_append_chain(knl_session_t *session, graph_disk_seg_t 
         memcpy(after, before, DEFAULT_PAGE_SIZE(session));
         header = (graph_adj_data_page_header_t *)(after + PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
         if (header->owner_vid != owner || header->direction != direction || header->edge_type_id != edge_type ||
-            header->directory_version != directory_version || header->ordered_count != 0) {
+            header->directory_version != directory_version) {
             CM_RESTORE_STACK(session->stack);
-            OG_THROW_ERROR(header->ordered_count != 0 ? ERR_CAPABILITY_NOT_SUPPORT : ERR_INVALID_PARAMETER,
-                header->ordered_count != 0 ? "adjacency mode" : "adjacency page");
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "adjacency page");
             return OG_ERROR;
         }
         degree += header->live_count;
@@ -1781,7 +2036,23 @@ static status_t edge_data_append_chain(knl_session_t *session, graph_disk_seg_t 
             OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "adjacency mode");
             return OG_ERROR;
         }
-        status = graph_data_append(after, DEFAULT_PAGE_SIZE(session), neighbor, eid);
+        if (put != NULL && put->ordered && put->sort_desc && header->next_page.logical_page_no != 0xFFFFFFFFU) {
+            int64 newest = 0;
+            int64 oldest = 0;
+            uint32 live = 0;
+            if (graph_data_ordered_bounds(after, DEFAULT_PAGE_SIZE(session), put->sort_width, &newest, &oldest,
+                &live) == OG_SUCCESS && live > 0 && put->sort_key < oldest) {
+                logical = header->next_page.logical_page_no;
+                CM_RESTORE_STACK(session->stack);
+                continue;
+            }
+        }
+        if (put != NULL && put->entry_size > GRAPH_ENTRY_SIZE_16) {
+            status = graph_data_append_exw(after, DEFAULT_PAGE_SIZE(session), neighbor, eid, put->payload,
+                put->payload_len, put->ordered, put->sort_desc, put->sort_key, put->sort_state, put->sort_width);
+        } else {
+            status = graph_data_append(after, DEFAULT_PAGE_SIZE(session), neighbor, eid);
+        }
         if (status == OG_SUCCESS) {
             status = edge_publish(session, physical, before, after);
             CM_RESTORE_STACK(session->stack);
@@ -1791,7 +2062,8 @@ static status_t edge_data_append_chain(knl_session_t *session, graph_disk_seg_t 
             CM_RESTORE_STACK(session->stack);
             return OG_ERROR;
         }
-        if (header->next_page.logical_page_no != 0xFFFFFFFFU) {
+        if ((put == NULL || !put->ordered || !put->sort_desc) &&
+            header->next_page.logical_page_no != 0xFFFFFFFFU) {
             logical = header->next_page.logical_page_no;
             CM_RESTORE_STACK(session->stack);
             continue;
@@ -1818,9 +2090,34 @@ static status_t edge_data_append_chain(knl_session_t *session, graph_disk_seg_t 
             memcpy(after, before, DEFAULT_PAGE_SIZE(session));
             edge_fill_identity(&identity, data_seg, fresh_logical);
             identity.segment_kind = GRAPH_SEG_ADJ_DATA;
-            if (graph_data_split(after, DEFAULT_PAGE_SIZE(session), fresh, DEFAULT_PAGE_SIZE(session), &identity) !=
-                OG_SUCCESS ||
-                graph_data_append(fresh, DEFAULT_PAGE_SIZE(session), neighbor, eid) != OG_SUCCESS) {
+            if (graph_data_split_ex(after, DEFAULT_PAGE_SIZE(session), fresh, DEFAULT_PAGE_SIZE(session), &identity,
+                    put == NULL ? 0 : put->sort_desc, put == NULL ? 0 : put->sort_width) != OG_SUCCESS) {
+                CM_RESTORE_STACK(session->stack);
+                return OG_ERROR;
+            }
+            if (put != NULL && put->ordered && put->sort_desc) {
+                int64 newest = 0;
+                int64 oldest = 0;
+                uint32 live = 0;
+                uint8 *dest = after;
+                if (graph_data_ordered_bounds(after, DEFAULT_PAGE_SIZE(session), put->sort_width, &newest, &oldest,
+                    &live) == OG_SUCCESS && live > 0 && put->sort_key < oldest) {
+                    dest = fresh;
+                }
+                if (graph_data_append_exw(dest, DEFAULT_PAGE_SIZE(session), neighbor, eid, put->payload,
+                    put->payload_len, put->ordered, put->sort_desc, put->sort_key, put->sort_state,
+                    put->sort_width) != OG_SUCCESS) {
+                    CM_RESTORE_STACK(session->stack);
+                    return OG_ERROR;
+                }
+            } else if (put != NULL && put->entry_size > GRAPH_ENTRY_SIZE_16) {
+                if (graph_data_append_exw(fresh, DEFAULT_PAGE_SIZE(session), neighbor, eid, put->payload,
+                    put->payload_len, put->ordered, put->sort_desc, put->sort_key, put->sort_state,
+                    put->sort_width) != OG_SUCCESS) {
+                    CM_RESTORE_STACK(session->stack);
+                    return OG_ERROR;
+                }
+            } else if (graph_data_append(fresh, DEFAULT_PAGE_SIZE(session), neighbor, eid) != OG_SUCCESS) {
                 CM_RESTORE_STACK(session->stack);
                 return OG_ERROR;
             }
@@ -1832,7 +2129,6 @@ static status_t edge_data_append_chain(knl_session_t *session, graph_disk_seg_t 
                 return OG_ERROR;
             }
             CM_RESTORE_STACK(session->stack);
-            OG_LOG_RUN_INF("GRAPH_EDGE_SPLIT logical=%u next=%u", logical, fresh_logical);
             OG_RETURN_IFERR(edge_format_then_publish(data_seg, fresh_logical, fresh_page, PAGE_TYPE_GRAPH_ADJ_DATA,
                 fresh, (uint32)(sizeof(graph_page_identity_t) + sizeof(graph_adj_data_page_header_t))));
             (void)old_next;
@@ -1846,7 +2142,7 @@ static status_t edge_data_append_chain(knl_session_t *session, graph_disk_seg_t 
 
 static status_t edge_attach_external(knl_session_t *session, graph_ddl_def_t *def, graph_disk_seg_t *dir_seg,
     graph_vid_t owner, uint8 direction, uint32 edge_type, uint16 schema, graph_vid_t neighbor, graph_eid_t eid,
-    const graph_vertex_slot_0_t *vertex)
+    const graph_vertex_slot_0_t *vertex, const edge_put_t *put)
 {
     graph_adj_descriptor_t desc = direction == GRAPH_ADJ_DIR_IN ? vertex->in_adj : vertex->out_adj;
     graph_disk_seg_t data_seg;
@@ -1925,7 +2221,7 @@ static status_t edge_attach_external(knl_session_t *session, graph_ddl_def_t *de
                     opened_data = 1;
                 }
                 return edge_data_append_chain(session, &data_seg, owner, direction, edge_type, schema, version,
-                    entry.root_locator.logical_page_no, neighbor, eid);
+                    entry.root_locator.logical_page_no, neighbor, eid, put);
             }
             if (entry.shard_count != 1 || entry.root_locator.logical_page_no != logical ||
                 at + sizeof(*target) > DEFAULT_PAGE_SIZE(session)) {
@@ -2168,7 +2464,7 @@ static status_t edge_attach_external(knl_session_t *session, graph_ddl_def_t *de
 
 static status_t edge_attach(knl_session_t *session, graph_ddl_def_t *def, graph_disk_seg_t *seg, graph_vid_t owner,
     uint8 direction, uint32 edge_type, uint16 schema, graph_vid_t neighbor, graph_eid_t eid, page_id_t vertex_page,
-    uint16 vertex_slot, graph_vertex_slot_0_t *vertex)
+    uint16 vertex_slot, graph_vertex_slot_0_t *vertex, const edge_put_t *put)
 {
     uint8 mode = edge_mode_of(vertex, direction);
     uint32 logical = 0;
@@ -2191,7 +2487,7 @@ static status_t edge_attach(knl_session_t *session, graph_ddl_def_t *def, graph_
         return OG_ERROR;
     }
     if (mode == GRAPH_ADJ_MODE_EXTERNAL) {
-        return edge_attach_external(session, def, seg, owner, direction, edge_type, schema, neighbor, eid, vertex);
+        return edge_attach_external(session, def, seg, owner, direction, edge_type, schema, neighbor, eid, vertex, put);
     }
     if (mode == GRAPH_ADJ_MODE_PACKED &&
         (direction == GRAPH_ADJ_DIR_IN ? vertex->in_adj.root.logical_page_no : vertex->out_adj.root.logical_page_no) !=
@@ -2213,10 +2509,10 @@ static status_t edge_attach(knl_session_t *session, graph_ddl_def_t *def, graph_
             CM_RESTORE_STACK(session->stack);
             if (promote) {
                 return edge_promote(session, def, seg, owner, direction, edge_type, schema, neighbor, eid, vertex_page,
-                    vertex_slot, vertex);
+                    vertex_slot, vertex, put);
             }
         }
-        status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, &object_slot,
+        status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, put, &object_slot,
             &generation);
         if (status == OG_SUCCESS) {
             return OG_SUCCESS;
@@ -2242,11 +2538,11 @@ static status_t edge_attach(knl_session_t *session, graph_ddl_def_t *def, graph_
             if (relocating) {
                 status = edge_adopt_shared(session, physical, owner_image, owner_len, &object_slot, &generation);
                 if (status == OG_SUCCESS) {
-                    status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid,
+                    status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, put,
                         &object_slot, &generation);
                 }
             } else {
-                status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, &object_slot,
+                status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, put, &object_slot,
                     &generation);
             }
             if (status == OG_SUCCESS) {
@@ -2273,11 +2569,11 @@ static status_t edge_attach(knl_session_t *session, graph_ddl_def_t *def, graph_
         if (relocating) {
             status = edge_adopt_shared(session, physical, owner_image, owner_len, &object_slot, &generation);
             if (status == OG_SUCCESS) {
-                status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, &object_slot,
+                status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, put, &object_slot,
                     &generation);
             }
         } else {
-            status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, &object_slot,
+            status = edge_mutate_shared(session, physical, owner, edge_type, schema, neighbor, eid, put, &object_slot,
                 &generation);
         }
         if (status != OG_SUCCESS) {
@@ -2347,11 +2643,28 @@ static status_t edge_put_typed(row_assist_t *ra, knl_column_t *column, const cha
     if (column->datatype == OG_TYPE_BIGINT) {
         return row_put_int64(ra, (int64)strtoll(value, NULL, 10));
     }
-    if (column->datatype == OG_TYPE_INTEGER || column->datatype == OG_TYPE_UINT32) {
+    if (column->datatype == OG_TYPE_INTEGER || column->datatype == OG_TYPE_UINT32 ||
+        column->datatype == OG_TYPE_SMALLINT || column->datatype == OG_TYPE_TINYINT) {
         return row_put_int32(ra, (int32)strtol(value, NULL, 10));
     }
-    if (column->datatype == OG_TYPE_REAL || column->datatype == OG_TYPE_FLOAT) {
+    if (column->datatype == OG_TYPE_REAL) {
         return row_put_real(ra, strtod(value, NULL));
+    }
+    if (column->datatype == OG_TYPE_FLOAT) {
+        float fv = (float)strtod(value, NULL);
+        CM_CHECK_ROW_FREE(ra, sizeof(float));
+        *(float *)CM_CURR_ROW_PTR(ra) = fv;
+        ra->head->size += (uint16)sizeof(float);
+        row_set_column_bits(ra, COL_BITS_4);
+        ra->col_id++;
+        return OG_SUCCESS;
+    }
+    if (column->datatype == OG_TYPE_TIMESTAMP || column->datatype == OG_TYPE_DATE) {
+        int64 unix_us = 0;
+        if (graph_inline_parse_time_us(value, &unix_us) != OG_SUCCESS) {
+            return row_put_str(ra, value);
+        }
+        return row_put_timestamp(ra, unix_us + CM_UNIX_EPOCH);
     }
     return row_put_str(ra, value);
 }
@@ -2443,6 +2756,168 @@ static status_t edge_scan_one(knl_session_t *session, graph_ddl_def_t *def, grap
     uint32 edge_type, uint16 schema, const graph_vertex_slot_0_t *vertex, graph_adj_hit_t *hits, uint32 cap,
     uint32 *count);
 
+static int edge_cmp_i64(int64 left, int64 right, uint8 cmp)
+{
+    if (cmp == 1) {
+        return left == right;
+    }
+    if (cmp == 2) {
+        return left != right;
+    }
+    if (cmp == 3) {
+        return left < right;
+    }
+    if (cmp == 4) {
+        return left <= right;
+    }
+    if (cmp == 5) {
+        return left > right;
+    }
+    if (cmp == 6) {
+        return left >= right;
+    }
+    return 1;
+}
+
+static status_t edge_apply_filter(knl_session_t *session, graph_ddl_def_t *def, uint32 graph_id,
+    uint32 virtual_partitions, uint32 edge_type, uint16 schema, uint8 direction, graph_adj_hit_t *hits, uint32 *count)
+{
+    edge_inline_rt_t rt;
+    const graph_inline_proj_t *proj;
+    uint32 nproj;
+    uint32 i;
+    uint32 kept = 0;
+    uint32 invalid_n = 0;
+    uint8 ordinal = 0;
+    int found = 0;
+    int64 *decoded = NULL;
+    uint8 *keep = NULL;
+    uint32 *invalid = NULL;
+
+    if (def == NULL || !def->filter_set || count == NULL) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(edge_load_inline(session, graph_id, schema, &rt));
+    proj = direction == GRAPH_ADJ_DIR_IN ? rt.in : rt.out;
+    nproj = direction == GRAPH_ADJ_DIR_IN ? rt.in_n : rt.out_n;
+    for (i = 0; i < nproj; i++) {
+        if (edge_eq(proj[i].property_name, def->filter_prop) ||
+            graph_inline_expr_match(&proj[i], def->filter_prop)) {
+            ordinal = (uint8)i;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        return OG_SUCCESS;
+    }
+    if (*count == 0) {
+        return OG_SUCCESS;
+    }
+    CM_SAVE_STACK(session->stack);
+    decoded = (int64 *)cm_push(session->stack, sizeof(int64) * (*count));
+    keep = (uint8 *)cm_push(session->stack, *count);
+    invalid = (uint32 *)cm_push(session->stack, sizeof(uint32) * (*count));
+    if (decoded == NULL || keep == NULL || invalid == NULL) {
+        CM_RESTORE_STACK(session->stack);
+        OG_THROW_ERROR(ERR_ALLOC_MEMORY, (uint64)(*count) * 16u, "inline filter");
+        return OG_ERROR;
+    }
+    for (i = 0; i < *count; i++) {
+        uint16 bitmap = hits[i].inline_state;
+        uint16 state = GRAPH_INLINE_STATE_NULL;
+        uint8 raw[GRAPH_INLINE_VALUE_MAX];
+        uint16 payload_len = hits[i].entry_size > GRAPH_ENTRY_SIZE_16 ?
+            (uint16)(hits[i].entry_size - GRAPH_ENTRY_SIZE_16) : 0;
+
+        decoded[i] = 0;
+        keep[i] = 1;
+        if (payload_len >= 2) {
+            memcpy(&bitmap, hits[i].inline_bytes, sizeof(bitmap));
+        }
+        if (payload_len > 2 &&
+            graph_inline_unpack_value(proj, (uint8)nproj, ordinal, bitmap, hits[i].inline_bytes + 2,
+                (uint16)(payload_len - 2), raw, sizeof(raw), &state) == OG_SUCCESS) {
+            if (state == GRAPH_INLINE_STATE_INVALID) {
+                invalid[invalid_n++] = i;
+            } else if (state == GRAPH_INLINE_STATE_VALID) {
+                if (proj[ordinal].target_type == GRAPH_INLINE_TIME32 ||
+                    proj[ordinal].target_type == GRAPH_INLINE_TIME64) {
+                    (void)graph_inline_time_decode(proj[ordinal].target_type, raw, proj[ordinal].encoded_width,
+                        proj[ordinal].base_time_us, proj[ordinal].unit, &decoded[i]);
+                } else if (proj[ordinal].target_type == GRAPH_INLINE_FP32 ||
+                    proj[ordinal].target_type == GRAPH_INLINE_FP64) {
+                    double dv = 0;
+                    (void)graph_inline_decode_fp(proj[ordinal].target_type, raw, proj[ordinal].encoded_width, 0, &dv);
+                    decoded[i] = (int64)dv;
+                } else {
+                    (void)graph_inline_decode_int(proj[ordinal].target_type, raw, proj[ordinal].encoded_width,
+                        proj[ordinal].base_int, &decoded[i]);
+                }
+            } else {
+                keep[i] = 0;
+            }
+        }
+    }
+    for (i = 1; i < invalid_n; i++) {
+        uint32 cur = invalid[i];
+        uint32 j = i;
+        while (j > 0 && hits[invalid[j - 1]].eid > hits[cur].eid) {
+            invalid[j] = invalid[j - 1];
+            j--;
+        }
+        invalid[j] = cur;
+    }
+    for (i = 0; i < invalid_n; i++) {
+        uint32 hit = invalid[i];
+        char text[GRAPH_PROP_VALUE_LEN];
+        bool32 is_null = OG_TRUE;
+        text[0] = '\0';
+        if (graph_query_edge_prop(session, def->graph_name, def->schema, graph_id, edge_type, virtual_partitions,
+            hits[hit].eid, def->filter_prop, 0, text, sizeof(text), &is_null) == OG_SUCCESS && !is_null) {
+            if (proj[ordinal].target_type == GRAPH_INLINE_TIME32 ||
+                proj[ordinal].target_type == GRAPH_INLINE_TIME64) {
+                (void)graph_inline_parse_time_us(text, &decoded[hit]);
+            } else {
+                decoded[hit] = (int64)strtoll(text, NULL, 10);
+            }
+        }
+    }
+    for (i = 0; i < *count; i++) {
+        int64 bound = 0;
+        if (keep[i]) {
+            if (proj[ordinal].target_type == GRAPH_INLINE_TIME32 || proj[ordinal].target_type == GRAPH_INLINE_TIME64) {
+                (void)graph_inline_parse_time_us(def->filter_value, &bound);
+            } else {
+                bound = (int64)strtoll(def->filter_value, NULL, 10);
+            }
+            {
+                uint8 cmp = 1;
+                if (def->filter_op[0] == '>' && def->filter_op[1] == '=') {
+                    cmp = 6;
+                } else if (def->filter_op[0] == '>') {
+                    cmp = 5;
+                } else if (def->filter_op[0] == '<' && def->filter_op[1] == '=') {
+                    cmp = 4;
+                } else if (def->filter_op[0] == '<' && def->filter_op[1] == '>') {
+                    cmp = 2;
+                } else if (def->filter_op[0] == '<') {
+                    cmp = 3;
+                } else if (def->filter_op[0] == '!') {
+                    cmp = 2;
+                }
+                keep[i] = (uint8)edge_cmp_i64(decoded[i], bound, cmp);
+            }
+        }
+        if (keep[i]) {
+            hits[kept++] = hits[i];
+        }
+    }
+    *count = kept;
+    CM_RESTORE_STACK(session->stack);
+    return OG_SUCCESS;
+}
+
 static status_t edge_resolve_endpoint(knl_session_t *session, uint32 graph_id, char *name, uint32 cap)
 {
     graph_vertex_type_ref_t type_ref;
@@ -2501,6 +2976,12 @@ static status_t edge_create(knl_session_t *session, graph_ddl_def_t *def)
     knl_savepoint_t savepoint;
     rowid_t rowid;
     uint32 n;
+    edge_inline_rt_t inline_rt;
+    edge_put_t out_put;
+    edge_put_t in_put;
+    uint16 edge_bitmap = 0;
+    uint8 edge_values[24];
+    uint16 edge_written = 0;
 
     for (n = 0; n < def->prop_count; n++) {
         OG_RETURN_IFERR(edge_resolve_token(session, def->props[n].value));
@@ -2546,6 +3027,18 @@ static status_t edge_create(knl_session_t *session, graph_ddl_def_t *def)
         OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "edge type", def->object_name);
         return OG_ERROR;
     }
+    OG_RETURN_IFERR(edge_load_inline(session, graph.graph_id, (uint16)edge_type->schema_layout_id, &inline_rt));
+    if (inline_rt.edge_n > 0 &&
+        edge_encode_proj(inline_rt.edge, inline_rt.edge_n, def, &edge_bitmap, edge_values, sizeof(edge_values),
+            &edge_written) != OG_SUCCESS) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "inline overflow");
+        return OG_ERROR;
+    }
+    if (edge_fill_put(&inline_rt, GRAPH_ADJ_DIR_OUT, def, &out_put) != OG_SUCCESS ||
+        edge_fill_put(&inline_rt, GRAPH_ADJ_DIR_IN, def, &in_put) != OG_SUCCESS) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "inline overflow");
+        return OG_ERROR;
+    }
     found = OG_FALSE;
     OG_RETURN_IFERR(graph_idmap_lookup(session, def->graph_name, src_type.namespace_id, def->src_key, def->schema,
         &src, &found, 0));
@@ -2578,8 +3071,12 @@ static status_t edge_create(knl_session_t *session, graph_ddl_def_t *def)
     }
     knl_savepoint(session, &savepoint);
     OG_RETURN_IFERR(edge_open(session, def, src_fields.virtual_partition_id, GRAPH_SEG_EDGE, &edge_seg));
-    if (edge_take_canonical(&edge_seg, edge_type->edge_type_id, (uint16)edge_type->schema_layout_id, src, dst,
-        &logical, &edge_page, &edge_slot) != OG_SUCCESS) {
+    if (edge_take_canonical(&edge_seg, edge_type->edge_type_id, (uint16)edge_type->schema_layout_id, inline_rt.slot_size,
+        src, dst, &logical, &edge_page, &edge_slot) != OG_SUCCESS) {
+        knl_rollback(session, &savepoint);
+        return OG_ERROR;
+    }
+    if (edge_write_inline(session, edge_page, edge_slot, edge_values, edge_written) != OG_SUCCESS) {
         knl_rollback(session, &savepoint);
         return OG_ERROR;
     }
@@ -2589,7 +3086,7 @@ static status_t edge_create(knl_session_t *session, graph_ddl_def_t *def)
         knl_rollback(session, &savepoint);
         return OG_ERROR;
     }
-    if (def->prop_count > 0) {
+    if (def->prop_count > 0 || inline_rt.edge_n > 0 || inline_rt.out_n > 0 || inline_rt.in_n > 0) {
         if (edge_insert_prop(session, def, graph.graph_id, edge_type->edge_type_id, edge_type->schema_layout_id, eid,
             &rowid) != OG_SUCCESS ||
             edge_patch_rowid(session, edge_page, edge_slot, rowid) != OG_SUCCESS) {
@@ -2599,10 +3096,12 @@ static status_t edge_create(knl_session_t *session, graph_ddl_def_t *def)
     }
     if (edge_open(session, def, src_fields.virtual_partition_id, GRAPH_SEG_ADJ_DIRECTORY, &out_seg) != OG_SUCCESS ||
         edge_attach(session, def, &out_seg, src, GRAPH_ADJ_DIR_OUT, edge_type->edge_type_id,
-            (uint16)edge_type->schema_layout_id, dst, eid, src_page, src_slot, &src_slot_image) != OG_SUCCESS ||
+            (uint16)edge_type->schema_layout_id, dst, eid, src_page, src_slot, &src_slot_image, &out_put) !=
+        OG_SUCCESS ||
         edge_open(session, def, dst_fields.virtual_partition_id, GRAPH_SEG_ADJ_DIRECTORY, &in_seg) != OG_SUCCESS ||
         edge_attach(session, def, &in_seg, dst, GRAPH_ADJ_DIR_IN, edge_type->edge_type_id,
-            (uint16)edge_type->schema_layout_id, src, eid, dst_page, dst_slot, &dst_slot_image) != OG_SUCCESS) {
+            (uint16)edge_type->schema_layout_id, src, eid, dst_page, dst_slot, &dst_slot_image, &in_put) !=
+        OG_SUCCESS) {
         knl_rollback(session, &savepoint);
         return OG_ERROR;
     }
@@ -2751,8 +3250,30 @@ static status_t edge_read_prop(knl_session_t *session, const char *schema, uint3
                 continue;
             }
             size = CURSOR_COLUMN_SIZE(cursor, i);
-            if (size != OG_NULL_VALUE_LEN && size > 0 && size < cap) {
-                if (memcpy_sp(out, cap, CURSOR_COLUMN_DATA(cursor, i), size) == EOK) {
+            if (size != OG_NULL_VALUE_LEN && size > 0) {
+                if (column->datatype == OG_TYPE_BIGINT && size == sizeof(int64)) {
+                    (void)snprintf_s(out, cap, cap - 1, "%lld", (long long)(*(int64 *)CURSOR_COLUMN_DATA(cursor, i)));
+                } else if ((column->datatype == OG_TYPE_INTEGER || column->datatype == OG_TYPE_UINT32 ||
+                    column->datatype == OG_TYPE_SMALLINT || column->datatype == OG_TYPE_TINYINT) &&
+                    size == sizeof(int32)) {
+                    (void)snprintf_s(out, cap, cap - 1, "%d", *(int32 *)CURSOR_COLUMN_DATA(cursor, i));
+                } else if (column->datatype == OG_TYPE_REAL && size == sizeof(double)) {
+                    (void)snprintf_s(out, cap, cap - 1, "%.17g", *(double *)CURSOR_COLUMN_DATA(cursor, i));
+                } else if (column->datatype == OG_TYPE_FLOAT && size == sizeof(float)) {
+                    (void)snprintf_s(out, cap, cap - 1, "%.9g", (double)(*(float *)CURSOR_COLUMN_DATA(cursor, i)));
+                } else if ((column->datatype == OG_TYPE_TIMESTAMP || column->datatype == OG_TYPE_DATE) &&
+                    size == sizeof(int64)) {
+                    text_t fmt;
+                    text_t text;
+                    char stamp[40];
+                    cm_str2text((char *)"YYYY-MM-DD HH24:MI:SS", &fmt);
+                    text.str = stamp;
+                    text.len = 0;
+                    if (cm_timestamp2text((timestamp_t) * (int64 *)CURSOR_COLUMN_DATA(cursor, i), &fmt, &text,
+                        sizeof(stamp)) == OG_SUCCESS) {
+                        (void)snprintf_s(out, cap, cap - 1, "%s+00:00", stamp);
+                    }
+                } else if (size < cap && memcpy_sp(out, cap, CURSOR_COLUMN_DATA(cursor, i), size) == EOK) {
                     out[size] = '\0';
                 }
             }
@@ -2766,7 +3287,8 @@ static status_t edge_read_prop(knl_session_t *session, const char *schema, uint3
 }
 
 static status_t edge_scan_data_chain(knl_session_t *session, graph_ddl_def_t *def, graph_vid_t owner, uint8 direction,
-    uint32 edge_type, uint32 version, uint32 first_logical, graph_adj_hit_t *hits, uint32 cap, uint32 *count)
+    uint32 edge_type, uint16 schema, uint32 version, uint32 first_logical, graph_adj_hit_t *hits, uint32 cap,
+    uint32 *count)
 {
     graph_vid_fields_t fields;
     graph_disk_seg_t seg;
@@ -2793,18 +3315,51 @@ static status_t edge_scan_data_chain(knl_session_t *session, graph_ddl_def_t *de
             return OG_ERROR;
         }
         header = (graph_adj_data_page_header_t *)(image + PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
-        if (header->ordered_count != 0) {
-            CM_RESTORE_STACK(session->stack);
-            OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "adjacency mode");
-            return OG_ERROR;
-        }
         if (graph_data_scan(image, DEFAULT_PAGE_SIZE(session), owner, direction, edge_type, version,
             hits + total, cap - total, &page_count) != OG_SUCCESS) {
             CM_RESTORE_STACK(session->stack);
             OG_THROW_ERROR(ERR_INVALID_PARAMETER, "adjacency page");
             return OG_ERROR;
         }
-        OG_LOG_RUN_INF("GRAPH_EDGE_DATA logical=%u live=%u", logical, page_count);
+        if (def != NULL && def->filter_set && header->ordered_count != 0 && page_count > 0) {
+            uint32 before = total;
+            uint8 sort_desc = 0;
+            total += page_count;
+            *count = page_count;
+            {
+                graph_ref_t graph;
+                bool32 found = OG_FALSE;
+                edge_inline_rt_t rt;
+                if (graph_dc_find_graph(session, def->graph_name, OG_FALSE, &found, &graph) == OG_SUCCESS && found) {
+                    if (edge_load_inline(session, graph.graph_id, schema, &rt) == OG_SUCCESS) {
+                        sort_desc = direction == GRAPH_ADJ_DIR_IN ? (uint8)rt.layout.in_sort_desc :
+                            (uint8)rt.layout.out_sort_desc;
+                    }
+                    if (sort_desc && def->filter_op[0] == '>') {
+                        uint32 one = 1;
+                        graph_adj_hit_t first = hits[before];
+                        (void)edge_apply_filter(session, def, graph.graph_id, graph.virtual_partitions, edge_type,
+                            schema, direction, &first, &one);
+                        if (one == 0) {
+                            CM_RESTORE_STACK(session->stack);
+                            *count = before;
+                            return OG_SUCCESS;
+                        }
+                    }
+                    (void)edge_apply_filter(session, def, graph.graph_id, graph.virtual_partitions, edge_type, schema,
+                        direction, hits + before, count);
+                }
+            }
+            if (*count == 0 && page_count > 0 && (def->filter_op[0] == '>' || def->filter_op[0] == '<')) {
+                CM_RESTORE_STACK(session->stack);
+                *count = before;
+                return OG_SUCCESS;
+            }
+            total = before + *count;
+            logical = header->next_page.logical_page_no;
+            CM_RESTORE_STACK(session->stack);
+            continue;
+        }
         total += page_count;
         logical = header->next_page.logical_page_no;
         CM_RESTORE_STACK(session->stack);
@@ -2818,7 +3373,8 @@ static status_t edge_scan_data_chain(knl_session_t *session, graph_ddl_def_t *de
 }
 
 static status_t edge_scan_external(knl_session_t *session, graph_ddl_def_t *def, graph_vid_t owner, uint8 direction,
-    uint32 edge_type, const graph_vertex_slot_0_t *vertex, graph_adj_hit_t *hits, uint32 cap, uint32 *count)
+    uint32 edge_type, uint16 schema, const graph_vertex_slot_0_t *vertex, graph_adj_hit_t *hits, uint32 cap,
+    uint32 *count)
 {
     graph_adj_descriptor_t desc = direction == GRAPH_ADJ_DIR_IN ? vertex->in_adj : vertex->out_adj;
     graph_vid_fields_t fields;
@@ -2869,7 +3425,7 @@ static status_t edge_scan_external(knl_session_t *session, graph_ddl_def_t *def,
             if (entry.root_locator.object_slot == GRAPH_LOCATOR_DATA_PAGE) {
                 uint32 first = entry.root_locator.logical_page_no;
                 CM_RESTORE_STACK(session->stack);
-                return edge_scan_data_chain(session, def, owner, direction, edge_type, version, first, hits, cap,
+                return edge_scan_data_chain(session, def, owner, direction, edge_type, schema, version, first, hits, cap,
                     count);
             }
             {
@@ -2882,14 +3438,33 @@ static status_t edge_scan_external(knl_session_t *session, graph_ddl_def_t *def,
                     return OG_ERROR;
                 }
                 for (i = 0; i < n; i++) {
-                    if (graph_excl_list_read(image, DEFAULT_PAGE_SIZE(session), entry.root_locator.object_slot, i,
-                        &hits[i].neighbor_vid, &hits[i].eid, &n) != OG_SUCCESS) {
+                    uint8 raw[GRAPH_ENTRY_SIZE_32];
+                    uint16 entry_size = GRAPH_ENTRY_SIZE_16;
+                    if (graph_excl_list_read_ex(image, DEFAULT_PAGE_SIZE(session), entry.root_locator.object_slot, i,
+                        &hits[i].neighbor_vid, &hits[i].eid, &n, raw, sizeof(raw), &entry_size) != OG_SUCCESS) {
                         CM_RESTORE_STACK(session->stack);
                         return OG_ERROR;
+                    }
+                    hits[i].entry_size = entry_size;
+                    hits[i].inline_state = 0;
+                    memset(hits[i].inline_bytes, 0, sizeof(hits[i].inline_bytes));
+                    if (entry_size > GRAPH_ENTRY_SIZE_16) {
+                        uint16 nb = (uint16)(entry_size - GRAPH_ENTRY_SIZE_16);
+                        memcpy(hits[i].inline_bytes, raw + GRAPH_ENTRY_SIZE_16, nb);
+                        memcpy(&hits[i].inline_state, hits[i].inline_bytes, sizeof(hits[i].inline_state));
                     }
                 }
                 *count = n;
                 CM_RESTORE_STACK(session->stack);
+                if (def != NULL && def->filter_set) {
+                    graph_ref_t graph;
+                    bool32 graph_found = OG_FALSE;
+                    if (graph_dc_find_graph(session, def->graph_name, OG_FALSE, &graph_found, &graph) == OG_SUCCESS &&
+                        graph_found) {
+                        return edge_apply_filter(session, def, graph.graph_id, graph.virtual_partitions, edge_type,
+                            schema, direction, hits, count);
+                    }
+                }
                 return OG_SUCCESS;
             }
         }
@@ -2924,7 +3499,7 @@ static status_t edge_scan_one(knl_session_t *session, graph_ddl_def_t *def, grap
         return OG_SUCCESS;
     }
     if (mode == GRAPH_ADJ_MODE_EXTERNAL) {
-        return edge_scan_external(session, def, owner, direction, edge_type, vertex, hits, cap, count);
+        return edge_scan_external(session, def, owner, direction, edge_type, schema, vertex, hits, cap, count);
     }
     if (mode != GRAPH_ADJ_MODE_PACKED && mode != GRAPH_ADJ_MODE_DIRECT) {
         OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "adjacency mode");
@@ -2948,6 +3523,14 @@ static status_t edge_scan_one(knl_session_t *session, graph_ddl_def_t *def, grap
     if (mode == GRAPH_ADJ_MODE_DIRECT) {
         status_t status = graph_adj_scan_direct(image, page_size, owner, direction, edge_type, hits, cap, count);
         CM_RESTORE_STACK(session->stack);
+        if (status == OG_SUCCESS && def != NULL && def->filter_set) {
+            graph_ref_t graph;
+            bool32 found = OG_FALSE;
+            if (graph_dc_find_graph(session, def->graph_name, OG_FALSE, &found, &graph) == OG_SUCCESS && found) {
+                return edge_apply_filter(session, def, graph.graph_id, graph.virtual_partitions, edge_type, schema,
+                    direction, hits, count);
+            }
+        }
         return status;
     }
     slot = (graph_adj_object_slot_t *)(image + edge_itl_limit(page_size) -
@@ -2977,8 +3560,17 @@ static status_t edge_scan_one(knl_session_t *session, graph_ddl_def_t *def, grap
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "packed adjacency");
         return OG_ERROR;
     }
-    (void)schema;
     CM_RESTORE_STACK(session->stack);
+    if (def != NULL && def->filter_set) {
+        graph_ref_t graph;
+        bool32 found = OG_FALSE;
+        status_t find_status = graph_dc_find_graph(session, def->graph_name, OG_FALSE, &found, &graph);
+        if (find_status == OG_SUCCESS && found) {
+            return edge_apply_filter(session, def, graph.graph_id, graph.virtual_partitions, edge_type, schema,
+                direction, hits, count);
+        }
+    }
+    (void)schema;
     return OG_SUCCESS;
 }
 
@@ -3102,6 +3694,7 @@ static status_t edge_match(knl_session_t *session, graph_ddl_def_t *def)
                     image = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
                     if (image != NULL && edge_read_copy(session, edge_page, image, PAGE_TYPE_GRAPH_EDGE) ==
                         OG_SUCCESS) {
+                        g_graph_edge_slot_reads++;
                         body = (graph_edge_slot_0_t *)graph_edge_slot_bytes(image, DEFAULT_PAGE_SIZE(session),
                             eid_fields.slot_id);
                         if (body != NULL) {
@@ -3136,13 +3729,450 @@ status_t knl_graph_edge_exec(knl_handle_t handle, graph_ddl_def_t *def)
     if (def->vertex_op == GRAPH_VERTEX_OP_MATCH_EDGE) {
         return edge_match(session, def);
     }
+    if (def->vertex_op == GRAPH_VERTEX_OP_SET_EDGE) {
+        return graph_update_edge_prop(session, def);
+    }
     OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph edge op");
     return OG_ERROR;
+}
+
+static status_t edge_update_dir_copy(knl_session_t *session, graph_ddl_def_t *def, graph_vid_t owner, uint8 direction,
+    uint32 edge_type, uint16 schema, graph_eid_t eid, const edge_put_t *put)
+{
+    graph_adj_hit_t hits[GRAPH_ADJ_SCAN_CAP];
+    uint32 count = 0;
+    uint32 i;
+    page_id_t physical;
+    uint16 slot_id = 0;
+    uint16 generation = 0;
+    graph_vertex_slot_0_t slot;
+    graph_vid_fields_t fields;
+    graph_disk_seg_t seg;
+    uint8 *before = NULL;
+    uint8 *after = NULL;
+    uint8 mode;
+
+    OG_RETURN_IFERR(edge_load_vertex(session, def, owner, &physical, &slot_id, &slot, &generation));
+    mode = edge_mode_of(&slot, direction);
+    if (mode == GRAPH_ADJ_MODE_PACKED) {
+        graph_adj_descriptor_t desc = direction == GRAPH_ADJ_DIR_IN ? slot.in_adj : slot.out_adj;
+        OG_RETURN_IFERR(graph_decode_vid(owner, &fields));
+        OG_RETURN_IFERR(edge_open(session, def, fields.virtual_partition_id, GRAPH_SEG_ADJ_DIRECTORY, &seg));
+        OG_RETURN_IFERR(edge_map(&seg, desc.root.logical_page_no, &physical));
+        CM_SAVE_STACK(session->stack);
+        before = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+        after = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+        if (before == NULL || after == NULL ||
+            edge_read_copy(session, physical, before, PAGE_TYPE_GRAPH_ADJ_DIR) != OG_SUCCESS) {
+            CM_RESTORE_STACK(session->stack);
+            return OG_ERROR;
+        }
+        memcpy(after, before, DEFAULT_PAGE_SIZE(session));
+        if (graph_packed_overwrite_payload(after, DEFAULT_PAGE_SIZE(session), owner, edge_type, eid, put->payload,
+            put->payload_len) != OG_SUCCESS) {
+            CM_RESTORE_STACK(session->stack);
+            return OG_ERROR;
+        }
+        if (edge_publish(session, physical, before, after) != OG_SUCCESS) {
+            CM_RESTORE_STACK(session->stack);
+            return OG_ERROR;
+        }
+        CM_RESTORE_STACK(session->stack);
+        return OG_SUCCESS;
+    }
+    if (mode == GRAPH_ADJ_MODE_EXTERNAL) {
+        graph_adj_descriptor_t desc = direction == GRAPH_ADJ_DIR_IN ? slot.in_adj : slot.out_adj;
+        graph_disk_seg_t data_seg;
+        uint32 logical;
+        uint32 version = 0;
+        uint32 steps = 0;
+        int found_entry = 0;
+
+        OG_RETURN_IFERR(graph_decode_vid(owner, &fields));
+        OG_RETURN_IFERR(edge_open(session, def, fields.virtual_partition_id, GRAPH_SEG_ADJ_DIRECTORY, &seg));
+        logical = desc.root.logical_page_no;
+        while (logical != 0xFFFFFFFFU && steps < GRAPH_EXCL_CHAIN_CAP && !found_entry) {
+            graph_adj_dir_page_header_t *header = NULL;
+            graph_adj_dir_entry_t entry;
+            uint16 dir_slot = 0;
+            status_t hit;
+            uint32 first = 0;
+
+            steps++;
+            OG_RETURN_IFERR(edge_map(&seg, logical, &physical));
+            CM_SAVE_STACK(session->stack);
+            before = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+            if (before == NULL || edge_read_copy(session, physical, before, PAGE_TYPE_GRAPH_ADJ_DIR) != OG_SUCCESS) {
+                CM_RESTORE_STACK(session->stack);
+                return OG_ERROR;
+            }
+            header = (graph_adj_dir_page_header_t *)(before + PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
+            if (version == 0) {
+                version = header->directory_version;
+            }
+            hit = graph_excl_find_type(before, DEFAULT_PAGE_SIZE(session), owner, direction, version, edge_type,
+                &dir_slot, &entry);
+            if (hit == OG_SUCCESS && entry.root_locator.object_slot == GRAPH_LOCATOR_DATA_PAGE) {
+                first = entry.root_locator.logical_page_no;
+                {
+                    uint32 data_head = first;
+                CM_RESTORE_STACK(session->stack);
+                OG_RETURN_IFERR(edge_open_mode(session, def, fields.virtual_partition_id, GRAPH_SEG_ADJ_DATA, &data_seg,
+                    0));
+                while (first != 0xFFFFFFFFU && !found_entry) {
+                    uint8 level = 0;
+                    uint32 next = 0xFFFFFFFFU;
+                    graph_vid_t neighbor = 0;
+                    OG_RETURN_IFERR(graph_resolve_page(&data_seg, first, &physical, &level));
+                    CM_SAVE_STACK(session->stack);
+                    before = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+                    after = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+                    if (before == NULL || after == NULL ||
+                        edge_read_copy(session, physical, before, PAGE_TYPE_GRAPH_ADJ_DATA) != OG_SUCCESS) {
+                        CM_RESTORE_STACK(session->stack);
+                        return OG_ERROR;
+                    }
+                    memcpy(after, before, DEFAULT_PAGE_SIZE(session));
+                    if (graph_data_rewrite_payload(after, DEFAULT_PAGE_SIZE(session), eid, put->payload, put->payload_len,
+                        put->sort_key, put->sort_state, put->sort_desc, put->sort_width, &neighbor, &next,
+                        &found_entry) != OG_SUCCESS) {
+                        CM_RESTORE_STACK(session->stack);
+                        return OG_ERROR;
+                    }
+                    if (found_entry && edge_publish(session, physical, before, after) != OG_SUCCESS) {
+                        CM_RESTORE_STACK(session->stack);
+                        return OG_ERROR;
+                    }
+                    if (found_entry && put->ordered && put->sort_desc) {
+                        uint32 target = data_head;
+                        uint32 walk = target;
+                        uint32 guard = 0;
+                        int moved = 0;
+                        while (walk != 0xFFFFFFFFU && guard < GRAPH_EXCL_CHAIN_CAP) {
+                            page_id_t walk_page;
+                            uint8 walk_level = 0;
+                            uint8 *walk_image;
+                            graph_adj_data_page_header_t *walk_header;
+                            int64 newest = 0;
+                            int64 oldest = 0;
+                            uint32 live = 0;
+                            guard++;
+                            if (graph_resolve_page(&data_seg, walk, &walk_page, &walk_level) != OG_SUCCESS) {
+                                CM_RESTORE_STACK(session->stack);
+                                return OG_ERROR;
+                            }
+                            walk_image = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+                            if (walk_image == NULL ||
+                                edge_read_copy(session, walk_page, walk_image, PAGE_TYPE_GRAPH_ADJ_DATA) != OG_SUCCESS) {
+                                CM_RESTORE_STACK(session->stack);
+                                return OG_ERROR;
+                            }
+                            walk_header = (graph_adj_data_page_header_t *)(walk_image + PAGE_HEAD_SIZE +
+                                sizeof(graph_page_identity_t));
+                            if (graph_data_ordered_bounds(walk_image, DEFAULT_PAGE_SIZE(session), put->sort_width,
+                                &newest, &oldest, &live) != OG_SUCCESS) {
+                                CM_RESTORE_STACK(session->stack);
+                                return OG_ERROR;
+                            }
+                            if (live == 0 || put->sort_key >= oldest ||
+                                walk_header->next_page.logical_page_no == 0xFFFFFFFFU) {
+                                target = walk;
+                                break;
+                            }
+                            walk = walk_header->next_page.logical_page_no;
+                        }
+                        if (target != first) {
+                            int deleted = 0;
+                            if (edge_read_copy(session, physical, before, PAGE_TYPE_GRAPH_ADJ_DATA) != OG_SUCCESS) {
+                                CM_RESTORE_STACK(session->stack);
+                                return OG_ERROR;
+                            }
+                            memcpy(after, before, DEFAULT_PAGE_SIZE(session));
+                            if (graph_data_delete_eid(after, DEFAULT_PAGE_SIZE(session), eid, &deleted) != OG_SUCCESS ||
+                                !deleted || edge_publish(session, physical, before, after) != OG_SUCCESS) {
+                                CM_RESTORE_STACK(session->stack);
+                                return OG_ERROR;
+                            }
+                            moved = 1;
+                        }
+                        CM_RESTORE_STACK(session->stack);
+                        if (moved) {
+                            return edge_data_append_chain(session, &data_seg, owner, direction, edge_type, schema,
+                                version, data_head, neighbor, eid, put);
+                        }
+                        return OG_SUCCESS;
+                    }
+                    CM_RESTORE_STACK(session->stack);
+                    first = next;
+                }
+                return found_entry ? OG_SUCCESS : OG_ERROR;
+                }
+            }
+            logical = header->next_page.logical_page_no;
+            CM_RESTORE_STACK(session->stack);
+            if (hit != OG_SUCCESS && hit != OG_EAGAIN) {
+                return OG_ERROR;
+            }
+        }
+        OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "graph edge", "adjacency");
+        return OG_ERROR;
+    }
+    (void)hits;
+    (void)count;
+    (void)i;
+    (void)schema;
+    return OG_SUCCESS;
+}
+
+static void edge_format_column(knl_column_t *column, knl_cursor_t *cursor, uint32 index, char *out, uint32 cap)
+{
+    uint32 size = CURSOR_COLUMN_SIZE(cursor, index);
+
+    out[0] = '\0';
+    if (column == NULL || size == OG_NULL_VALUE_LEN || size == 0) {
+        return;
+    }
+    if (column->datatype == OG_TYPE_BIGINT && size == sizeof(int64)) {
+        (void)snprintf_s(out, cap, cap - 1, "%lld", (long long)(*(int64 *)CURSOR_COLUMN_DATA(cursor, index)));
+    } else if ((column->datatype == OG_TYPE_INTEGER || column->datatype == OG_TYPE_UINT32 ||
+        column->datatype == OG_TYPE_SMALLINT || column->datatype == OG_TYPE_TINYINT) && size == sizeof(int32)) {
+        (void)snprintf_s(out, cap, cap - 1, "%d", *(int32 *)CURSOR_COLUMN_DATA(cursor, index));
+    } else if (column->datatype == OG_TYPE_REAL && size == sizeof(double)) {
+        (void)snprintf_s(out, cap, cap - 1, "%.17g", *(double *)CURSOR_COLUMN_DATA(cursor, index));
+    } else if (column->datatype == OG_TYPE_FLOAT && size == sizeof(float)) {
+        (void)snprintf_s(out, cap, cap - 1, "%.9g", (double)(*(float *)CURSOR_COLUMN_DATA(cursor, index)));
+    } else if ((column->datatype == OG_TYPE_TIMESTAMP || column->datatype == OG_TYPE_DATE) && size == sizeof(int64)) {
+        text_t fmt;
+        text_t text;
+        char stamp[40];
+        cm_str2text((char *)"YYYY-MM-DD HH24:MI:SS", &fmt);
+        text.str = stamp;
+        text.len = 0;
+        if (cm_timestamp2text((timestamp_t) * (int64 *)CURSOR_COLUMN_DATA(cursor, index), &fmt, &text,
+            sizeof(stamp)) == OG_SUCCESS) {
+            (void)snprintf_s(out, cap, cap - 1, "%s+00:00", stamp);
+        }
+    } else if (size < cap && memcpy_sp(out, cap, CURSOR_COLUMN_DATA(cursor, index), size) == EOK) {
+        out[size] = '\0';
+    }
+}
+
+static status_t edge_merge_row_props(knl_session_t *session, graph_ddl_def_t *def, uint32 graph_id, uint32 edge_type,
+    rowid_t rowid)
+{
+    char table[GRAPH_NAME_LEN];
+    knl_dictionary_t dc;
+    knl_cursor_t *cursor = NULL;
+    dc_entity_t *entity = NULL;
+    bool32 found = OG_FALSE;
+    uint32 i;
+    uint32 saved = def->prop_count;
+    graph_prop_def_t keep[GRAPH_MAX_PROPS];
+    int ret = snprintf_s(table, sizeof(table), sizeof(table) - 1, "GET_%u_%u", graph_id, edge_type);
+
+    if (ret < 0 || IS_INVALID_ROWID(rowid)) {
+        return OG_SUCCESS;
+    }
+    memcpy(keep, def->props, sizeof(keep));
+    OG_RETURN_IFERR(edge_open_table(session, def->schema, table, &dc));
+    entity = DC_ENTITY(&dc);
+    CM_SAVE_STACK(session->stack);
+    cursor = knl_push_cursor(session);
+    cursor->action = CURSOR_ACTION_SELECT;
+    cursor->scan_mode = SCAN_MODE_ROWID;
+    cursor->rowid = rowid;
+    if (knl_open_cursor(session, cursor, &dc) != OG_SUCCESS || knl_fetch_by_rowid(session, cursor, &found) != OG_SUCCESS) {
+        knl_close_cursor(session, cursor);
+        CM_RESTORE_STACK(session->stack);
+        knl_close_dc(&dc);
+        return OG_ERROR;
+    }
+    if (found) {
+        def->prop_count = 0;
+        for (i = 3; i < entity->column_count && def->prop_count < GRAPH_MAX_PROPS; i++) {
+            knl_column_t *column = DC_GET_COLUMN_PTR(entity, i);
+            uint32 k;
+            int replaced = 0;
+            if (column == NULL || column->name == NULL) {
+                continue;
+            }
+            edge_copy(def->props[def->prop_count].name, GRAPH_NAME_LEN, column->name);
+            edge_format_column(column, cursor, i, def->props[def->prop_count].value, GRAPH_PROP_VALUE_LEN);
+            for (k = 0; k < saved; k++) {
+                if (edge_eq(keep[k].name, column->name)) {
+                    edge_copy(def->props[def->prop_count].value, GRAPH_PROP_VALUE_LEN, keep[k].value);
+                    replaced = 1;
+                    break;
+                }
+            }
+            (void)replaced;
+            def->prop_count++;
+        }
+    }
+    knl_close_cursor(session, cursor);
+    CM_RESTORE_STACK(session->stack);
+    knl_close_dc(&dc);
+    return OG_SUCCESS;
+}
+
+static status_t edge_update_prop_row(knl_session_t *session, graph_ddl_def_t *def, uint32 graph_id, uint32 edge_type,
+    rowid_t rowid)
+{
+    char table[GRAPH_NAME_LEN];
+    knl_dictionary_t dc;
+    knl_cursor_t *cursor = NULL;
+    dc_entity_t *entity = NULL;
+    bool32 found = OG_FALSE;
+    row_assist_t ra;
+    uint32 i;
+    uint16 cols[GRAPH_MAX_PROPS];
+    uint16 n = 0;
+    int ret = snprintf_s(table, sizeof(table), sizeof(table) - 1, "GET_%u_%u", graph_id, edge_type);
+
+    if (ret < 0 || IS_INVALID_ROWID(rowid) || def->prop_count == 0) {
+        return OG_SUCCESS;
+    }
+    OG_RETURN_IFERR(edge_open_table(session, def->schema, table, &dc));
+    entity = DC_ENTITY(&dc);
+    CM_SAVE_STACK(session->stack);
+    cursor = knl_push_cursor(session);
+    cursor->action = CURSOR_ACTION_UPDATE;
+    cursor->scan_mode = SCAN_MODE_ROWID;
+    cursor->rowid = rowid;
+    cursor->update_info.data = (char *)cm_push(session->stack, OG_MAX_ROW_SIZE);
+    if (cursor->update_info.data == NULL || knl_open_cursor(session, cursor, &dc) != OG_SUCCESS ||
+        knl_fetch_by_rowid(session, cursor, &found) != OG_SUCCESS || !found) {
+        knl_close_cursor(session, cursor);
+        CM_RESTORE_STACK(session->stack);
+        knl_close_dc(&dc);
+        return OG_ERROR;
+    }
+    for (i = 3; i < entity->column_count && n < GRAPH_MAX_PROPS; i++) {
+        knl_column_t *column = DC_GET_COLUMN_PTR(entity, i);
+        if (column != NULL && column->name != NULL && edge_prop(def, column->name) != NULL) {
+            cols[n++] = (uint16)i;
+        }
+    }
+    cursor->update_info.count = n;
+    row_init(&ra, cursor->update_info.data, OG_MAX_ROW_SIZE, n);
+    for (i = 0; i < n; i++) {
+        knl_column_t *column = DC_GET_COLUMN_PTR(entity, cols[i]);
+        cursor->update_info.columns[i] = cols[i];
+        if (edge_put_typed(&ra, column, edge_prop(def, column->name)) != OG_SUCCESS) {
+            knl_close_cursor(session, cursor);
+            CM_RESTORE_STACK(session->stack);
+            knl_close_dc(&dc);
+            return OG_ERROR;
+        }
+    }
+    cm_decode_row(cursor->update_info.data, cursor->update_info.offsets, cursor->update_info.lens, NULL);
+    if (n > 0 && knl_internal_update(session, cursor) != OG_SUCCESS) {
+        knl_close_cursor(session, cursor);
+        CM_RESTORE_STACK(session->stack);
+        knl_close_dc(&dc);
+        return OG_ERROR;
+    }
+    knl_close_cursor(session, cursor);
+    CM_RESTORE_STACK(session->stack);
+    knl_close_dc(&dc);
+    return OG_SUCCESS;
+}
+
+status_t graph_update_edge_prop(knl_handle_t handle, graph_ddl_def_t *def)
+{
+    knl_session_t *session = (knl_session_t *)handle;
+    graph_ref_t graph;
+    bool32 found = OG_FALSE;
+    graph_eid_t eid = 0;
+    graph_vid_t src = 0;
+    graph_vid_t dst = 0;
+    graph_id_layout_t layout;
+    graph_eid_fields_t fields;
+    graph_disk_seg_t seg;
+    page_id_t physical;
+    uint8 level = 0;
+    uint8 *image = NULL;
+    graph_edge_slot_0_t *body = NULL;
+    edge_inline_rt_t rt;
+    edge_put_t out_put;
+    edge_put_t in_put;
+    uint16 bitmap = 0;
+    uint8 values[24];
+    uint16 written = 0;
+    uint32 edge_type = 0;
+    uint16 schema_layout = 0;
+    rowid_t rowid;
+
+    if (def == NULL || def->graph_name[0] == '\0' || def->prop_count == 0) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph edge set");
+        return OG_ERROR;
+    }
+    memset(&rowid, 0, sizeof(rowid));
+    eid = (graph_eid_t)strtoull(def->src_key, NULL, 10);
+    OG_RETURN_IFERR(graph_dc_open(session));
+    if (graph_dc_find_graph(session, def->graph_name, OG_FALSE, &found, &graph) != OG_SUCCESS || !found) {
+        graph_dc_close(session);
+        return OG_ERROR;
+    }
+    graph_dc_close(session);
+    layout.virtual_partition_count = graph.virtual_partitions;
+    layout.eid_layout = GRAPH_EID_LAYOUT_V1;
+    OG_RETURN_IFERR(graph_decode_eid(&layout, eid, &fields));
+    OG_RETURN_IFERR(graph_query_edge_ends(session, def->graph_name, graph.virtual_partitions, eid, 0, &src, &dst,
+        &found));
+    if (!found) {
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(edge_open(session, def, fields.virtual_partition_id, GRAPH_SEG_EDGE, &seg));
+    OG_RETURN_IFERR(graph_resolve_page(&seg, fields.logical_page_no, &physical, &level));
+    CM_SAVE_STACK(session->stack);
+    image = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+    if (image == NULL || edge_read_copy(session, physical, image, PAGE_TYPE_GRAPH_EDGE) != OG_SUCCESS) {
+        CM_RESTORE_STACK(session->stack);
+        return OG_ERROR;
+    }
+    body = (graph_edge_slot_0_t *)graph_edge_slot_bytes(image, DEFAULT_PAGE_SIZE(session), fields.slot_id);
+    if (body == NULL) {
+        CM_RESTORE_STACK(session->stack);
+        return OG_ERROR;
+    }
+    edge_type = body->meta.edge_type_id;
+    schema_layout = body->meta.schema_layout_id;
+    rowid = body->property_rowid;
+    CM_RESTORE_STACK(session->stack);
+    OG_RETURN_IFERR(edge_load_inline(session, graph.graph_id, schema_layout, &rt));
+    OG_RETURN_IFERR(edge_merge_row_props(session, def, graph.graph_id, edge_type, rowid));
+    if (session->rm->txn == NULL && tx_begin(session) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    if (rt.edge_n > 0) {
+        if (edge_encode_proj(rt.edge, rt.edge_n, def, &bitmap, values, sizeof(values), &written) != OG_SUCCESS) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "inline overflow");
+            return OG_ERROR;
+        }
+        OG_RETURN_IFERR(edge_write_inline(session, physical, fields.slot_id, values, written));
+    }
+    if (edge_fill_put(&rt, GRAPH_ADJ_DIR_OUT, def, &out_put) != OG_SUCCESS ||
+        edge_fill_put(&rt, GRAPH_ADJ_DIR_IN, def, &in_put) != OG_SUCCESS) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "inline overflow");
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(edge_update_dir_copy(session, def, src, GRAPH_ADJ_DIR_OUT, edge_type, schema_layout, eid, &out_put));
+    OG_RETURN_IFERR(edge_update_dir_copy(session, def, dst, GRAPH_ADJ_DIR_IN, edge_type, schema_layout, eid, &in_put));
+    return edge_update_prop_row(session, def, graph.graph_id, edge_type, rowid);
 }
 
 status_t graph_query_neighbors(knl_handle_t handle, const char *graph_name, const char *schema, graph_vid_t vid,
     uint8 direction, uint32 edge_type, uint16 schema_layout_id, uint64 query_scn, void *hits, uint32 cap,
     uint32 *count)
+{
+    return graph_query_neighbors_ex(handle, graph_name, schema, vid, direction, edge_type, schema_layout_id, query_scn,
+        NULL, hits, cap, count);
+}
+
+status_t graph_query_neighbors_ex(knl_handle_t handle, const char *graph_name, const char *schema, graph_vid_t vid,
+    uint8 direction, uint32 edge_type, uint16 schema_layout_id, uint64 query_scn, const graph_adj_filter_t *filter,
+    void *hits, uint32 cap, uint32 *count)
 {
     knl_session_t *session = (knl_session_t *)handle;
     graph_ddl_def_t def;
@@ -3158,6 +4188,31 @@ status_t graph_query_neighbors(knl_handle_t handle, const char *graph_name, cons
     edge_copy(def.graph_name, GRAPH_NAME_LEN, graph_name);
     if (schema != NULL) {
         edge_copy(def.schema, GRAPH_SCHEMA_LEN, schema);
+    }
+    if (filter != NULL && filter->set) {
+        def.filter_set = 1;
+        edge_copy(def.filter_prop, GRAPH_NAME_LEN, filter->prop);
+        edge_copy(def.filter_value, GRAPH_PROP_VALUE_LEN, filter->value);
+        if ((def.filter_value[0] == '\'' || def.filter_value[0] == '"') && def.filter_value[1] != '\0') {
+            uint32 n = (uint32)strlen(def.filter_value);
+            if (n >= 2 && def.filter_value[n - 1] == def.filter_value[0]) {
+                memmove(def.filter_value, def.filter_value + 1, n - 2);
+                def.filter_value[n - 2] = '\0';
+            }
+        }
+        if (filter->cmp == 1) {
+            edge_copy(def.filter_op, sizeof(def.filter_op), "=");
+        } else if (filter->cmp == 2) {
+            edge_copy(def.filter_op, sizeof(def.filter_op), "<>");
+        } else if (filter->cmp == 3) {
+            edge_copy(def.filter_op, sizeof(def.filter_op), "<");
+        } else if (filter->cmp == 4) {
+            edge_copy(def.filter_op, sizeof(def.filter_op), "<=");
+        } else if (filter->cmp == 5) {
+            edge_copy(def.filter_op, sizeof(def.filter_op), ">");
+        } else if (filter->cmp == 6) {
+            edge_copy(def.filter_op, sizeof(def.filter_op), ">=");
+        }
     }
     OG_RETURN_IFERR(edge_load_vertex_scn(session, &def, vid, query_scn, &physical, &slot_id, &slot, &generation));
     return edge_scan_one(session, &def, vid, direction, edge_type, schema_layout_id, &slot, (graph_adj_hit_t *)hits,
@@ -3211,6 +4266,7 @@ status_t graph_query_edge_prop(knl_handle_t handle, const char *graph_name, cons
         CM_RESTORE_STACK(session->stack);
         return OG_ERROR;
     }
+    g_graph_edge_slot_reads++;
     body = (graph_edge_slot_0_t *)graph_edge_slot_bytes(image, DEFAULT_PAGE_SIZE(session), fields.slot_id);
     if (body == NULL || IS_INVALID_ROWID(body->property_rowid)) {
         CM_RESTORE_STACK(session->stack);
@@ -3259,11 +4315,29 @@ status_t graph_query_edge_prop(knl_handle_t handle, const char *graph_name, cons
             *is_null = OG_FALSE;
             if (column->datatype == OG_TYPE_BIGINT && size == sizeof(int64)) {
                 (void)snprintf_s(out, cap, cap - 1, "%lld", (long long)(*(int64 *)CURSOR_COLUMN_DATA(cursor, i)));
-            } else if ((column->datatype == OG_TYPE_INTEGER || column->datatype == OG_TYPE_UINT32) &&
+            } else if ((column->datatype == OG_TYPE_INTEGER || column->datatype == OG_TYPE_UINT32 ||
+                column->datatype == OG_TYPE_SMALLINT || column->datatype == OG_TYPE_TINYINT) &&
                 size == sizeof(int32)) {
                 (void)snprintf_s(out, cap, cap - 1, "%d", *(int32 *)CURSOR_COLUMN_DATA(cursor, i));
-            } else             if (column->datatype == OG_TYPE_REAL && size == sizeof(double)) {
+            } else if (column->datatype == OG_TYPE_REAL && size == sizeof(double)) {
                 (void)snprintf_s(out, cap, cap - 1, "%.17g", *(double *)CURSOR_COLUMN_DATA(cursor, i));
+            } else if (column->datatype == OG_TYPE_FLOAT && size == sizeof(float)) {
+                (void)snprintf_s(out, cap, cap - 1, "%.9g", (double)(*(float *)CURSOR_COLUMN_DATA(cursor, i)));
+            } else if ((column->datatype == OG_TYPE_TIMESTAMP || column->datatype == OG_TYPE_DATE) &&
+                size == sizeof(int64)) {
+                int64 unix_us = *(int64 *)CURSOR_COLUMN_DATA(cursor, i) + CM_UNIX_EPOCH;
+                text_t fmt;
+                text_t text;
+                char stamp[40];
+                cm_str2text((char *)"YYYY-MM-DD HH24:MI:SS", &fmt);
+                text.str = stamp;
+                text.len = 0;
+                if (cm_timestamp2text((timestamp_t) * (int64 *)CURSOR_COLUMN_DATA(cursor, i), &fmt, &text,
+                    sizeof(stamp)) == OG_SUCCESS) {
+                    (void)snprintf_s(out, cap, cap - 1, "%s+00:00", stamp);
+                } else {
+                    (void)snprintf_s(out, cap, cap - 1, "%lld", (long long)unix_us);
+                }
             } else if (size < cap) {
                 if (memcpy_sp(out, cap, CURSOR_COLUMN_DATA(cursor, i), size) == EOK) {
                     out[size] = '\0';

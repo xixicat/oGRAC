@@ -24,6 +24,7 @@
  */
 #include "knl_graph_ddl.h"
 #include "knl_graph_dc.h"
+#include "knl_graph_inline.h"
 #include "knl_database.h"
 #include "knl_extern_table_defs.h"
 #include "knl_dc.h"
@@ -56,13 +57,7 @@ static status_t graph_reject_clauses(graph_ddl_def_t *def)
     if (graph_ddl_reject_unsupported(def->clause_flags) == OG_SUCCESS) {
         return OG_SUCCESS;
     }
-    if ((def->clause_flags & GRAPH_DDL_SUPER_NODE_POLICY) != 0) {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "SUPER NODE POLICY");
-    } else if ((def->clause_flags & GRAPH_DDL_SORT_BY) != 0) {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "SORT BY");
-    } else {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "INLINE PROPERTIES");
-    }
+    OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "SUPER NODE POLICY");
     return OG_ERROR;
 }
 
@@ -365,13 +360,24 @@ static status_t graph_insert_property_row(knl_session_t *session, graph_prop_def
     return status;
 }
 
+static status_t graph_insert_layout_full(knl_session_t *session, uint32 graph_id, uint32 layout_id, uint32 owner_kind,
+    uint32 owner_type_id, uint32 edge_inline, uint32 out_inline, uint32 in_inline, uint32 slot_size,
+    uint32 out_sort, uint32 in_sort, uint32 out_desc, uint32 in_desc);
+
 static status_t graph_insert_layout_row(knl_session_t *session, uint32 graph_id, uint32 layout_id, uint32 owner_kind,
     uint32 owner_type_id, uint32 slot_size)
+{
+    return graph_insert_layout_full(session, graph_id, layout_id, owner_kind, owner_type_id, 0, 0, 0, slot_size, 0, 0,
+        0, 0);
+}
+
+static status_t graph_insert_layout_full(knl_session_t *session, uint32 graph_id, uint32 layout_id, uint32 owner_kind,
+    uint32 owner_type_id, uint32 edge_inline, uint32 out_inline, uint32 in_inline, uint32 slot_size,
+    uint32 out_sort, uint32 in_sort, uint32 out_desc, uint32 in_desc)
 {
     knl_cursor_t *cursor = NULL;
     row_assist_t ra;
     status_t status;
-    uint32 i;
 
     CM_SAVE_STACK(session->stack);
     cursor = knl_push_cursor(session);
@@ -387,8 +393,14 @@ static status_t graph_insert_layout_row(knl_session_t *session, uint32 graph_id,
     if (status == OG_SUCCESS) {
         status = row_put_uint32(&ra, owner_type_id);
     }
-    for (i = 0; status == OG_SUCCESS && i < 3; i++) {
-        status = row_put_uint32(&ra, 0);
+    if (status == OG_SUCCESS) {
+        status = row_put_uint32(&ra, edge_inline);
+    }
+    if (status == OG_SUCCESS) {
+        status = row_put_uint32(&ra, out_inline);
+    }
+    if (status == OG_SUCCESS) {
+        status = row_put_uint32(&ra, in_inline);
     }
     if (status == OG_SUCCESS) {
         status = row_put_uint32(&ra, slot_size);
@@ -396,8 +408,17 @@ static status_t graph_insert_layout_row(knl_session_t *session, uint32 graph_id,
     if (status == OG_SUCCESS) {
         status = row_put_uint32(&ra, 1);
     }
-    for (i = 0; status == OG_SUCCESS && i < 4; i++) {
-        status = row_put_uint32(&ra, 0);
+    if (status == OG_SUCCESS) {
+        status = row_put_uint32(&ra, out_sort);
+    }
+    if (status == OG_SUCCESS) {
+        status = row_put_uint32(&ra, in_sort);
+    }
+    if (status == OG_SUCCESS) {
+        status = row_put_uint32(&ra, out_desc);
+    }
+    if (status == OG_SUCCESS) {
+        status = row_put_uint32(&ra, in_desc);
     }
     if (status == OG_SUCCESS) {
         status = row_put_uint32(&ra, GRAPH_OBJ_ACTIVE);
@@ -405,6 +426,177 @@ static status_t graph_insert_layout_row(knl_session_t *session, uint32 graph_id,
     status = graph_insert_finish(session, cursor, status);
     CM_RESTORE_STACK(session->stack);
     return status;
+}
+
+static uint32 graph_prop_id_of(graph_ddl_def_t *def, const uint32 *property_ids, const char *name)
+{
+    uint32 i;
+
+    for (i = 0; i < def->prop_count; i++) {
+        if (cm_str_equal_ins(def->props[i].name, name)) {
+            return property_ids[i];
+        }
+    }
+    return 0;
+}
+
+static status_t graph_insert_inline_rows(knl_session_t *session, graph_ddl_def_t *def, uint32 graph_id,
+    uint32 layout_id, const uint32 *property_ids)
+{
+    uint32 i;
+    uint8 ordinal[5] = { 0 };
+
+    for (i = 0; i < def->inline_count; i++) {
+        knl_cursor_t *cursor = NULL;
+        row_assist_t ra;
+        status_t status;
+        graph_inline_decl_t *item = &def->inlines[i];
+        uint32 property_id = item->is_hash ? 0 : graph_prop_id_of(def, property_ids, item->property_name);
+
+        if (item->direction == 0 || item->direction > 4) {
+            return OG_ERROR;
+        }
+        if (ordinal[item->direction] >= 8) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "inline projection count");
+            return OG_ERROR;
+        }
+        CM_SAVE_STACK(session->stack);
+        cursor = knl_push_cursor(session);
+        knl_open_sys_cursor(session, cursor, CURSOR_ACTION_INSERT, SYS_GRAPH_INLINE_PROJ_ID, OG_INVALID_ID32);
+        row_init(&ra, (char *)cursor->row, HEAP_MAX_ROW_SIZE(session), SYS_GRAPH_INLINE_PROJ_COL_COUNT);
+        status = row_put_uint32(&ra, graph_id);
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, layout_id);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, item->direction);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, ordinal[item->direction]);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, property_id);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_str(&ra, item->expression_text);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, item->target_type);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, item->encoded_width);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, item->base_kind);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_int64(&ra, item->base_int);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_str(&ra, item->base_time_text);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, item->unit);
+        }
+        if (status == OG_SUCCESS) {
+            status = row_put_uint32(&ra, item->overflow);
+        }
+        status = graph_insert_finish(session, cursor, status);
+        CM_RESTORE_STACK(session->stack);
+        if (status != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        ordinal[item->direction]++;
+    }
+    return OG_SUCCESS;
+}
+
+static status_t graph_prepare_inline_layout(graph_ddl_def_t *def, uint32 vertex_slot, int edge_owner,
+    uint32 *edge_inline, uint32 *out_inline, uint32 *in_inline, uint32 *slot_size)
+{
+    uint32 i;
+    uint16 edge_w = 0;
+    uint16 out_w = 0;
+    uint16 in_w = 0;
+    uint16 vertex_w = 0;
+    uint8 edge_n = 0;
+    uint8 out_n = 0;
+    uint8 in_n = 0;
+    uint8 vertex_n = 0;
+
+    *edge_inline = 0;
+    *out_inline = 0;
+    *in_inline = 0;
+    for (i = 0; i < def->inline_count; i++) {
+        graph_inline_decl_t *item = &def->inlines[i];
+        if (item->encoded_width == 0) {
+            item->encoded_width = graph_inline_width(item->target_type);
+        }
+        if ((item->target_type == GRAPH_INLINE_TIME32 || item->target_type == GRAPH_INLINE_TIME64) &&
+            (item->unit == 0 || item->base_time_text[0] == '\0' ||
+            graph_inline_base_forbidden(item->base_time_text))) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "INLINE TIME BASE");
+            return OG_ERROR;
+        }
+        if (item->direction == GRAPH_INLINE_DIR_EDGE) {
+            edge_w = (uint16)(edge_w + item->encoded_width);
+            edge_n++;
+        } else if (item->direction == GRAPH_INLINE_DIR_OUT) {
+            out_w = (uint16)(out_w + item->encoded_width);
+            out_n++;
+        } else if (item->direction == GRAPH_INLINE_DIR_IN) {
+            in_w = (uint16)(in_w + item->encoded_width);
+            in_n++;
+        } else if (item->direction == GRAPH_INLINE_DIR_VERTEX) {
+            vertex_w = (uint16)(vertex_w + item->encoded_width);
+            vertex_n++;
+        }
+    }
+    if (edge_n > 8 || out_n > 8 || in_n > 8 || vertex_n > 8) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "inline projection count");
+        return OG_ERROR;
+    }
+    if (!edge_owner) {
+        uint32 budget = vertex_slot > 48 ? vertex_slot - 48 : 0;
+        if (vertex_n > 0 && budget == 0) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "VERTEX_INLINE_SIZE");
+            return OG_ERROR;
+        }
+        if (vertex_w > budget) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "vertex inline width");
+            return OG_ERROR;
+        }
+        *edge_inline = vertex_w;
+        *slot_size = vertex_slot;
+        return OG_SUCCESS;
+    }
+    *edge_inline = edge_w;
+    *out_inline = graph_inline_payload_bytes(out_w);
+    *in_inline = graph_inline_payload_bytes(in_w);
+    if (out_n > 0 && *out_inline == 0) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "OUT inline width");
+        return OG_ERROR;
+    }
+    if (in_n > 0 && *in_inline == 0) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "IN inline width");
+        return OG_ERROR;
+    }
+    if (def->slot_profile == 1) {
+        *slot_size = 40;
+    } else if (def->slot_profile == 2) {
+        *slot_size = 48;
+    } else if (def->slot_profile == 3) {
+        *slot_size = 56;
+    } else if (def->slot_profile == 4) {
+        *slot_size = 64;
+    } else {
+        *slot_size = graph_inline_edge_slot_size(edge_w);
+    }
+    if (*slot_size == 0 || edge_w > (*slot_size - 40)) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "EDGE_SLOT_PROFILE");
+        return OG_ERROR;
+    }
+    return OG_SUCCESS;
 }
 
 static status_t graph_insert_part_key_row(knl_session_t *session, uint32 graph_id, uint32 vertex_type_id,
@@ -842,31 +1034,44 @@ status_t knl_create_vertex_type(knl_handle_t handle, graph_ddl_def_t *def)
         return OG_ERROR;
     }
 
-    graph_lock_catalog(session);
-    if (graph_dc_find_vertex_type(session, graph.graph_id, def->object_name, OG_TRUE, &found, &existing) != OG_SUCCESS) {
-        graph_unlock_catalog(session);
-        graph_dc_close(session);
-        return OG_ERROR;
-    }
-    if (found) {
-        graph_unlock_catalog(session);
-        graph_dc_close(session);
-        OG_THROW_ERROR(ERR_OBJECT_EXISTS, "vertex type", def->object_name);
-        return OG_ERROR;
-    }
-    if (graph_insert_namespace_row(session, graph.graph_id, namespace_id, namespace_name, type_id) != OG_SUCCESS ||
-        graph_insert_label_row(session, def->object_name, graph.graph_id, label_id, type_id, GRAPH_LABEL_ROLE_TYPE,
-            ordinal) != OG_SUCCESS ||
-        graph_insert_layout_row(session, graph.graph_id, layout_id, GRAPH_OWNER_VERTEX, type_id, graph.slot_size) !=
-        OG_SUCCESS ||
-        graph_insert_vertex_type_row(session, def->object_name, graph.graph_id, type_id, namespace_id, label_id,
-            layout_id, property_oid) != OG_SUCCESS ||
-        graph_insert_properties(session, def, graph.graph_id, GRAPH_OWNER_VERTEX, type_id, 0, property_ids) !=
-        OG_SUCCESS ||
-        graph_insert_part_keys(session, def, graph.graph_id, type_id, property_ids) != OG_SUCCESS) {
-        graph_unlock_catalog(session);
-        graph_dc_close(session);
-        return OG_ERROR;
+    {
+        uint32 edge_inline = 0;
+        uint32 out_inline = 0;
+        uint32 in_inline = 0;
+        uint32 slot_size = graph.slot_size;
+        if (graph_prepare_inline_layout(def, graph.slot_size, 0, &edge_inline, &out_inline, &in_inline, &slot_size) !=
+            OG_SUCCESS) {
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+        graph_lock_catalog(session);
+        if (graph_dc_find_vertex_type(session, graph.graph_id, def->object_name, OG_TRUE, &found, &existing) !=
+            OG_SUCCESS) {
+            graph_unlock_catalog(session);
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+        if (found) {
+            graph_unlock_catalog(session);
+            graph_dc_close(session);
+            OG_THROW_ERROR(ERR_OBJECT_EXISTS, "vertex type", def->object_name);
+            return OG_ERROR;
+        }
+        if (graph_insert_namespace_row(session, graph.graph_id, namespace_id, namespace_name, type_id) != OG_SUCCESS ||
+            graph_insert_label_row(session, def->object_name, graph.graph_id, label_id, type_id, GRAPH_LABEL_ROLE_TYPE,
+                ordinal) != OG_SUCCESS ||
+            graph_insert_layout_full(session, graph.graph_id, layout_id, GRAPH_OWNER_VERTEX, type_id, edge_inline, 0, 0,
+                slot_size, 0, 0, 0, 0) != OG_SUCCESS ||
+            graph_insert_vertex_type_row(session, def->object_name, graph.graph_id, type_id, namespace_id, label_id,
+                layout_id, property_oid) != OG_SUCCESS ||
+            graph_insert_properties(session, def, graph.graph_id, GRAPH_OWNER_VERTEX, type_id, 0, property_ids) !=
+            OG_SUCCESS ||
+            graph_insert_inline_rows(session, def, graph.graph_id, layout_id, property_ids) != OG_SUCCESS ||
+            graph_insert_part_keys(session, def, graph.graph_id, type_id, property_ids) != OG_SUCCESS) {
+            graph_unlock_catalog(session);
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
     }
     graph_unlock_catalog(session);
     (void)graph_dc_get_layout(session, graph.graph_id, layout_id, &found, &graph.slot_size, &graph.status);
@@ -1006,16 +1211,29 @@ status_t knl_create_edge_type(knl_handle_t handle, graph_ddl_def_t *def)
         graph_dc_close(session);
         return OG_ERROR;
     }
-    graph_lock_catalog(session);
-    if (graph_insert_layout_row(session, graph.graph_id, layout_id, GRAPH_OWNER_EDGE, edge_type_id,
-            GRAPH_EDGE_SLOT_AUTO) != OG_SUCCESS ||
-        graph_insert_edge_type_row(session, def->object_name, graph.graph_id, edge_type_id, src.vertex_type_id,
-            dst.vertex_type_id, layout_id, property_oid) != OG_SUCCESS ||
-        graph_insert_properties(session, def, graph.graph_id, GRAPH_OWNER_EDGE, edge_type_id, 0, property_ids) !=
-        OG_SUCCESS) {
-        graph_unlock_catalog(session);
-        graph_dc_close(session);
-        return OG_ERROR;
+    {
+        uint32 edge_inline = 0;
+        uint32 out_inline = 0;
+        uint32 in_inline = 0;
+        uint32 slot_size = GRAPH_EDGE_SLOT_AUTO;
+        if (graph_prepare_inline_layout(def, graph.slot_size, 1, &edge_inline, &out_inline, &in_inline, &slot_size) !=
+            OG_SUCCESS) {
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+        graph_lock_catalog(session);
+        if (graph_insert_layout_full(session, graph.graph_id, layout_id, GRAPH_OWNER_EDGE, edge_type_id, edge_inline,
+                out_inline, in_inline, slot_size, def->out_sort_ordinal, def->in_sort_ordinal, def->out_sort_desc,
+                def->in_sort_desc) != OG_SUCCESS ||
+            graph_insert_edge_type_row(session, def->object_name, graph.graph_id, edge_type_id, src.vertex_type_id,
+                dst.vertex_type_id, layout_id, property_oid) != OG_SUCCESS ||
+            graph_insert_properties(session, def, graph.graph_id, GRAPH_OWNER_EDGE, edge_type_id, 0, property_ids) !=
+            OG_SUCCESS ||
+            graph_insert_inline_rows(session, def, graph.graph_id, layout_id, property_ids) != OG_SUCCESS) {
+            graph_unlock_catalog(session);
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
     }
     graph_unlock_catalog(session);
     (void)graph_dc_find_edge_types(session, graph.graph_id, def->object_name, OG_FALSE, edges, GRAPH_EDGE_TYPE_CAP,

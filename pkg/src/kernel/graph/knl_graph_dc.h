@@ -27,6 +27,7 @@
 
 #include "cm_defs.h"
 #include "knl_defs.h"
+#include "knl_graph_inline.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -100,8 +101,25 @@ status_t graph_dc_find_label(knl_handle_t session, uint32 graph_id, const char *
     bool32 *found, graph_label_ref_t *ref);
 status_t graph_dc_type_of_label_set(knl_handle_t session, uint32 graph_id, uint32 label_set_id, bool32 *found,
     uint32 *vertex_type_id);
+typedef struct st_graph_layout_ref {
+    uint32 slot_size;
+    uint32 status;
+    uint32 edge_inline_bytes;
+    uint32 out_inline_bytes;
+    uint32 in_inline_bytes;
+    uint32 out_sort_ordinal;
+    uint32 in_sort_ordinal;
+    uint32 out_sort_desc;
+    uint32 in_sort_desc;
+    uint32 hash_algo_version;
+} graph_layout_ref_t;
+
 status_t graph_dc_get_layout(knl_handle_t session, uint32 graph_id, uint32 layout_id, bool32 *found,
     uint32 *slot_size, uint32 *status);
+status_t graph_dc_get_layout_ref(knl_handle_t session, uint32 graph_id, uint32 layout_id, bool32 *found,
+    graph_layout_ref_t *ref);
+status_t graph_dc_load_inline_proj(knl_handle_t session, uint32 graph_id, uint32 layout_id, uint8 direction,
+    graph_inline_proj_t *out, uint32 cap, uint32 *count);
 status_t graph_dc_next_id(knl_handle_t session, uint32 table_id, uint32 id_column, bool32 filter_graph,
     uint32 graph_id, uint32 *next_id);
 status_t graph_dc_count_common(knl_handle_t session, uint32 graph_id, uint32 *used_count);

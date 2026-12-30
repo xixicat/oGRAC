@@ -12,7 +12,24 @@ extern "C" {
 typedef struct st_graph_adj_hit {
     graph_vid_t neighbor_vid;
     graph_eid_t eid;
+    uint16 entry_size;
+    uint16 inline_state;
+    uint8 inline_bytes[16];
 } graph_adj_hit_t;
+
+typedef struct st_graph_adj_filter {
+    uint8 set;
+    uint8 ordinal;
+    uint8 cmp;
+    uint8 target_type;
+    uint8 encoded_width;
+    uint8 unit;
+    uint8 base_kind;
+    int64 base_int;
+    int64 base_time_us;
+    char prop[64];
+    char value[128];
+} graph_adj_filter_t;
 
 status_t graph_adj_scan_packed(const uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type,
     graph_adj_hit_t *hits, uint32 cap, uint32 *count);

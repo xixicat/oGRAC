@@ -39,6 +39,9 @@ extern "C" {
 #define GRAPH_MAX_PROPS 32
 #define GRAPH_MAX_LABELS 8
 #define GRAPH_MAX_PART_KEYS 8
+#define GRAPH_MAX_INLINE_DECL 12
+#define GRAPH_STORAGE_TEXT_LEN 2048
+#define GRAPH_INLINE_EXPR_LEN 192
 
 typedef struct st_graph_prop_def {
     char name[GRAPH_NAME_LEN];
@@ -47,6 +50,21 @@ typedef struct st_graph_prop_def {
     uint16 size;
     uint8 nullable;
 } graph_prop_def_t;
+
+typedef struct st_graph_inline_decl {
+    uint8 direction;
+    uint8 target_type;
+    uint8 encoded_width;
+    uint8 overflow;
+    uint8 unit;
+    uint8 base_kind;
+    uint8 is_direct;
+    uint8 is_hash;
+    int64 base_int;
+    char property_name[64];
+    char expression_text[GRAPH_INLINE_EXPR_LEN];
+    char base_time_text[64];
+} graph_inline_decl_t;
 
 typedef struct st_graph_ddl_def {
     char schema[GRAPH_SCHEMA_LEN];
@@ -84,6 +102,18 @@ typedef struct st_graph_ddl_def {
     uint32 extra_label_count;
     char extra_labels[GRAPH_MAX_LABELS][GRAPH_NAME_LEN];
     void *cypher_query;
+    uint8 slot_profile;
+    uint8 out_sort_ordinal;
+    uint8 in_sort_ordinal;
+    uint8 out_sort_desc;
+    uint8 in_sort_desc;
+    uint32 inline_count;
+    graph_inline_decl_t inlines[GRAPH_MAX_INLINE_DECL];
+    char storage_text[GRAPH_STORAGE_TEXT_LEN];
+    char filter_prop[GRAPH_NAME_LEN];
+    char filter_op[8];
+    char filter_value[GRAPH_PROP_VALUE_LEN];
+    uint8 filter_set;
 } graph_ddl_def_t;
 
 status_t knl_create_graph(knl_handle_t session, graph_ddl_def_t *def);

@@ -55,13 +55,14 @@ static status_t graph_neighbors(knl_handle_t session, const graph_expand_req_t *
 
     *count = 0;
     if (type_count == 0) {
-        return graph_query_neighbors(session, req->graph_name, req->schema, vid, dir, req->edge_type,
-            req->schema_layout_id, req->query_scn, adj, cap, count);
+        return graph_query_neighbors_ex(session, req->graph_name, req->schema, vid, dir, req->edge_type,
+            req->schema_layout_id, req->query_scn, req->filter.set ? &req->filter : NULL, adj, cap, count);
     }
     for (t = 0; t < type_count; t++) {
         uint32 got = 0;
-        if (graph_query_neighbors(session, req->graph_name, req->schema, vid, dir, req->edge_types[t],
-                req->schema_layout_ids[t], req->query_scn, adj + total, cap - total, &got) != OG_SUCCESS) {
+        if (graph_query_neighbors_ex(session, req->graph_name, req->schema, vid, dir, req->edge_types[t],
+                req->schema_layout_ids[t], req->query_scn, req->filter.set ? &req->filter : NULL, adj + total,
+                cap - total, &got) != OG_SUCCESS) {
             return OG_ERROR;
         }
         total += got;

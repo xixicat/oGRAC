@@ -1461,7 +1461,7 @@ status_t cypher_parse_query(const char *sql, uint32 len, cypher_query_t *query)
     if (cypher_try_word(&lex, "EXPLAIN")) {
         query->explain = 1;
     }
-    if (cypher_try_word(&lex, "SET") || cypher_try_word(&lex, "REMOVE") || cypher_try_word(&lex, "DELETE")) {
+    if (cypher_try_word(&lex, "REMOVE") || cypher_try_word(&lex, "DELETE")) {
         OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "cypher clause");
         return OG_ERROR;
     }
@@ -1508,6 +1508,38 @@ status_t cypher_parse_query(const char *sql, uint32 len, cypher_query_t *query)
                 if (!cypher_take(&lex, ',')) {
                     break;
                 }
+            }
+        } else if (cypher_try_word(&lex, "SET")) {
+            clause->kind = CYPHER_CLAUSE_SET;
+            query->has_write = 1;
+            OG_RETURN_IFERR(cypher_ident(&lex, clause->set_var, sizeof(clause->set_var)));
+            if (!cypher_take(&lex, '.')) {
+                OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "SET property expected");
+                return OG_ERROR;
+            }
+            OG_RETURN_IFERR(cypher_ident(&lex, clause->set_prop, sizeof(clause->set_prop)));
+            if (!cypher_take(&lex, '=')) {
+                OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "SET value expected");
+                return OG_ERROR;
+            }
+            cypher_skip(&lex);
+            {
+                uint32 n = 0;
+                if (lex.sql[lex.pos] == '\'' || lex.sql[lex.pos] == '"') {
+                    char q = lex.sql[lex.pos++];
+                    while (lex.pos < lex.len && lex.sql[lex.pos] != q && n + 1 < sizeof(clause->set_value)) {
+                        clause->set_value[n++] = lex.sql[lex.pos++];
+                    }
+                    if (lex.pos < lex.len && lex.sql[lex.pos] == q) {
+                        lex.pos++;
+                    }
+                } else {
+                    while (lex.pos < lex.len && lex.sql[lex.pos] != ' ' && lex.sql[lex.pos] != '\n' &&
+                        lex.sql[lex.pos] != ';' && n + 1 < sizeof(clause->set_value)) {
+                        clause->set_value[n++] = lex.sql[lex.pos++];
+                    }
+                }
+                clause->set_value[n] = '\0';
             }
         } else if (cypher_try_word(&lex, "RETURN")) {
             clause->kind = CYPHER_CLAUSE_RETURN;

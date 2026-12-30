@@ -25,6 +25,7 @@
 #include "ddl_parser.h"
 #include "knl_graph_ddl.h"
 #include "knl_graph_vertex.h"
+#include "knl_graph_inline.h"
 #include "cypher_parse.h"
 #include "cypher_exec.h"
 #include "ogsql_parser.h"
@@ -33,6 +34,9 @@
 #include "cm_error.h"
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <stdio.h>
 
 static status_t graph_copy_word(word_t *word, char *dst, uint32 dst_size)
 {
@@ -236,6 +240,477 @@ static status_t graph_parse_columns(lex_t *lex, graph_ddl_def_t *def)
     return graph_parse_column_text(lex, def, &bracket.text);
 }
 
+static void graph_copy_sql_text(char *dst, uint32 cap, const char *src, uint32 len)
+{
+    uint32 n = len < cap - 1 ? len : cap - 1;
+    uint32 i;
+
+    for (i = 0; i < n; i++) {
+        dst[i] = src[i];
+    }
+    dst[n] = '\0';
+}
+
+static uint8 graph_inline_type_of(const char *name)
+{
+    if (strcasecmp(name, "INLINE_INT8") == 0) {
+        return GRAPH_INLINE_INT8;
+    }
+    if (strcasecmp(name, "INLINE_UINT8") == 0) {
+        return GRAPH_INLINE_UINT8;
+    }
+    if (strcasecmp(name, "INLINE_INT16") == 0) {
+        return GRAPH_INLINE_INT16;
+    }
+    if (strcasecmp(name, "INLINE_UINT16") == 0) {
+        return GRAPH_INLINE_UINT16;
+    }
+    if (strcasecmp(name, "INLINE_INT32") == 0) {
+        return GRAPH_INLINE_INT32;
+    }
+    if (strcasecmp(name, "INLINE_UINT32") == 0) {
+        return GRAPH_INLINE_UINT32;
+    }
+    if (strcasecmp(name, "INLINE_INT64") == 0) {
+        return GRAPH_INLINE_INT64;
+    }
+    if (strcasecmp(name, "INLINE_UINT64") == 0) {
+        return GRAPH_INLINE_UINT64;
+    }
+    if (strcasecmp(name, "INLINE_FP32") == 0) {
+        return GRAPH_INLINE_FP32;
+    }
+    if (strcasecmp(name, "INLINE_FP64") == 0) {
+        return GRAPH_INLINE_FP64;
+    }
+    if (strcasecmp(name, "INLINE_TIME32") == 0) {
+        return GRAPH_INLINE_TIME32;
+    }
+    if (strcasecmp(name, "INLINE_TIME64") == 0) {
+        return GRAPH_INLINE_TIME64;
+    }
+    return 0;
+}
+
+static const char *graph_skip_inline_space(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+        p++;
+    }
+    return p;
+}
+
+static int graph_read_ident(const char **pp, char *out, uint32 cap)
+{
+    const char *p = graph_skip_inline_space(*pp);
+    uint32 n = 0;
+
+    if (!isalpha((unsigned char)*p) && *p != '_') {
+        return 0;
+    }
+    while (isalnum((unsigned char)*p) || *p == '_') {
+        if (n + 1 < cap) {
+            out[n++] = *p;
+        }
+        p++;
+    }
+    out[n] = '\0';
+    *pp = p;
+    return 1;
+}
+
+static status_t graph_parse_inline_item(const char **pp, uint8 direction, graph_ddl_def_t *def)
+{
+    graph_inline_decl_t *item;
+    char word[64];
+    const char *p = graph_skip_inline_space(*pp);
+    const char *expr_begin;
+    int depth;
+
+    if (def->inline_count >= GRAPH_MAX_INLINE_DECL) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "inline projection count");
+        return OG_ERROR;
+    }
+    item = &def->inlines[def->inline_count];
+    memset(item, 0, sizeof(*item));
+    item->direction = direction;
+    item->overflow = GRAPH_INLINE_OVERFLOW_REJECT;
+    expr_begin = p;
+    if (!graph_read_ident(&p, word, sizeof(word))) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "inline expression expected");
+        return OG_ERROR;
+    }
+    if (strcasecmp(word, "CAST") == 0) {
+        char expr[GRAPH_NAME_LEN];
+        char type_name[64];
+        p = graph_skip_inline_space(p);
+        if (*p != '(') {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "CAST expression expected");
+            return OG_ERROR;
+        }
+        p++;
+        if (!graph_read_ident(&p, expr, sizeof(expr))) {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "inline property expected");
+            return OG_ERROR;
+        }
+        p = graph_skip_inline_space(p);
+        if (strncasecmp(p, "AS", 2) != 0) {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "CAST AS expected");
+            return OG_ERROR;
+        }
+        p += 2;
+        if (!graph_read_ident(&p, type_name, sizeof(type_name))) {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "INLINE type expected");
+            return OG_ERROR;
+        }
+        item->target_type = graph_inline_type_of(type_name);
+        item->encoded_width = graph_inline_width(item->target_type);
+        if (item->target_type == 0) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "INLINE type");
+            return OG_ERROR;
+        }
+        p = graph_skip_inline_space(p);
+        if (strncasecmp(p, "WITH", 4) == 0) {
+            p += 4;
+            p = graph_skip_inline_space(p);
+            if (*p != '(') {
+                OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "WITH options expected");
+                return OG_ERROR;
+            }
+            p++;
+            depth = 1;
+            while (*p != '\0' && depth > 0) {
+                if (*p == '(') {
+                    depth++;
+                } else if (*p == ')') {
+                    depth--;
+                    if (depth == 0) {
+                        p++;
+                        break;
+                    }
+                } else if (strncasecmp(p, "OVERFLOW", 8) == 0) {
+                    p += 8;
+                    p = graph_skip_inline_space(p);
+                    if (*p == '=') {
+                        p++;
+                    }
+                    p = graph_skip_inline_space(p);
+                    if (strncasecmp(p, "WARNING", 7) == 0) {
+                        item->overflow = GRAPH_INLINE_OVERFLOW_WARNING;
+                        p += 7;
+                        continue;
+                    }
+                    if (strncasecmp(p, "REJECT", 6) == 0) {
+                        item->overflow = GRAPH_INLINE_OVERFLOW_REJECT;
+                        p += 6;
+                        continue;
+                    }
+                } else if (strncasecmp(p, "UNIT", 4) == 0) {
+                    p += 4;
+                    p = graph_skip_inline_space(p);
+                    if (*p == '=') {
+                        p++;
+                    }
+                    p = graph_skip_inline_space(p);
+                    if (strncasecmp(p, "MICROSECOND", 11) == 0) {
+                        item->unit = GRAPH_INLINE_UNIT_MICROSECOND;
+                        p += 11;
+                        continue;
+                    }
+                    if (strncasecmp(p, "MILLISECOND", 11) == 0) {
+                        item->unit = GRAPH_INLINE_UNIT_MILLISECOND;
+                        p += 11;
+                        continue;
+                    }
+                    if (strncasecmp(p, "SECOND", 6) == 0) {
+                        item->unit = GRAPH_INLINE_UNIT_SECOND;
+                        p += 6;
+                        continue;
+                    }
+                } else if (strncasecmp(p, "BASE", 4) == 0) {
+                    const char *base_begin;
+                    p += 4;
+                    p = graph_skip_inline_space(p);
+                    if (*p == '=') {
+                        p++;
+                    }
+                    p = graph_skip_inline_space(p);
+                    base_begin = p;
+                    if (*p == '\'') {
+                        p++;
+                        while (*p != '\0' && *p != '\'') {
+                            p++;
+                        }
+                        if (*p == '\'') {
+                            p++;
+                        }
+                    } else {
+                        while (*p != '\0' && *p != ',' && *p != ')') {
+                            p++;
+                        }
+                    }
+                    graph_copy_sql_text(item->base_time_text, sizeof(item->base_time_text), base_begin,
+                        (uint32)(p - base_begin));
+                    if (graph_inline_base_forbidden(item->base_time_text)) {
+                        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "INLINE BASE");
+                        return OG_ERROR;
+                    }
+                    item->base_kind = (item->target_type == GRAPH_INLINE_TIME32 ||
+                        item->target_type == GRAPH_INLINE_TIME64) ? GRAPH_INLINE_BASE_TIME : GRAPH_INLINE_BASE_INT;
+                    continue;
+                }
+                p++;
+            }
+        }
+        p = graph_skip_inline_space(p);
+        if (*p != ')') {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "CAST close expected");
+            return OG_ERROR;
+        }
+        p++;
+        snprintf(item->property_name, sizeof(item->property_name), "%s", expr);
+        item->is_direct = 1;
+        graph_copy_sql_text(item->expression_text, sizeof(item->expression_text), expr_begin,
+            (uint32)(p - expr_begin));
+        if ((item->target_type == GRAPH_INLINE_TIME32 || item->target_type == GRAPH_INLINE_TIME64) &&
+            (item->base_time_text[0] == '\0' || item->unit == 0 ||
+            graph_inline_parse_time_us(item->base_time_text, &item->base_int) != OG_SUCCESS)) {
+            OG_THROW_ERROR(ERR_INVALID_PARAMETER, "INLINE TIME BASE");
+            return OG_ERROR;
+        }
+        if (item->base_time_text[0] != '\0') {
+            item->base_kind = (item->target_type == GRAPH_INLINE_TIME32 ||
+                item->target_type == GRAPH_INLINE_TIME64) ? GRAPH_INLINE_BASE_TIME : GRAPH_INLINE_BASE_INT;
+        }
+    } else if (strcasecmp(word, "HASH32_VERIFY") == 0) {
+        item->is_hash = 1;
+        item->target_type = GRAPH_INLINE_HASH32;
+        item->encoded_width = 4;
+        p = graph_skip_inline_space(p);
+        if (*p != '(') {
+            OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "HASH32_VERIFY arguments expected");
+            return OG_ERROR;
+        }
+        depth = 0;
+        do {
+            if (*p == '(') {
+                depth++;
+            } else if (*p == ')') {
+                depth--;
+            }
+            p++;
+        } while (*p != '\0' && depth > 0);
+        graph_copy_sql_text(item->expression_text, sizeof(item->expression_text), expr_begin,
+            (uint32)(p - expr_begin));
+        snprintf(item->property_name, sizeof(item->property_name), "%s", "HASH32_VERIFY");
+    } else {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "inline expression");
+        return OG_ERROR;
+    }
+    p = graph_skip_inline_space(p);
+    if (strncasecmp(p, "AS", 2) == 0 && !isalnum((unsigned char)p[2])) {
+        char alias[GRAPH_NAME_LEN];
+        p += 2;
+        if (graph_read_ident(&p, alias, sizeof(alias))) {
+            uint32 used = (uint32)strlen(item->expression_text);
+            snprintf(item->property_name, sizeof(item->property_name), "%s", alias);
+            if (used + 5 + strlen(alias) < sizeof(item->expression_text)) {
+                snprintf(item->expression_text + used, sizeof(item->expression_text) - used, " AS %s", alias);
+            }
+        }
+    }
+    def->inline_count++;
+    *pp = p;
+    return OG_SUCCESS;
+}
+
+static status_t graph_parse_inline_list(const char **pp, uint8 direction, graph_ddl_def_t *def)
+{
+    const char *p = graph_skip_inline_space(*pp);
+
+    if (*p != '(') {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "INLINE PROPERTIES list expected");
+        return OG_ERROR;
+    }
+    p++;
+    for (;;) {
+        p = graph_skip_inline_space(p);
+        if (*p == ')') {
+            p++;
+            break;
+        }
+        OG_RETURN_IFERR(graph_parse_inline_item(&p, direction, def));
+        p = graph_skip_inline_space(p);
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p == ')') {
+            p++;
+            break;
+        }
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "INLINE PROPERTIES separator");
+        return OG_ERROR;
+    }
+    *pp = p;
+    def->clause_flags |= GRAPH_DDL_INLINE_PROPERTIES;
+    return OG_SUCCESS;
+}
+
+static status_t graph_parse_sort_clause(const char **pp, uint8 direction, graph_ddl_def_t *def)
+{
+    const char *p = graph_skip_inline_space(*pp);
+    char name[GRAPH_NAME_LEN];
+    uint8 ordinal = 0;
+    uint32 i;
+    uint8 found = 0;
+
+    if (*p != '(') {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "SORT BY expected");
+        return OG_ERROR;
+    }
+    p++;
+    p = graph_skip_inline_space(p);
+    if (strncasecmp(p, "SORT", 4) != 0) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "SORT BY expected");
+        return OG_ERROR;
+    }
+    p += 4;
+    p = graph_skip_inline_space(p);
+    if (strncasecmp(p, "BY", 2) != 0) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "SORT BY expected");
+        return OG_ERROR;
+    }
+    p += 2;
+    if (!graph_read_ident(&p, name, sizeof(name))) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "sort key expected");
+        return OG_ERROR;
+    }
+    for (i = 0; i < def->inline_count; i++) {
+        if (def->inlines[i].direction == direction && strcasecmp(def->inlines[i].property_name, name) == 0) {
+            ordinal = 0;
+            {
+                uint32 j;
+                for (j = 0; j < i; j++) {
+                    if (def->inlines[j].direction == direction) {
+                        ordinal++;
+                    }
+                }
+            }
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "SORT BY property");
+        return OG_ERROR;
+    }
+    p = graph_skip_inline_space(p);
+    if (direction == GRAPH_INLINE_DIR_OUT) {
+        def->out_sort_ordinal = (uint8)(0x80u | ordinal);
+        def->out_sort_desc = 0;
+        if (strncasecmp(p, "DESC", 4) == 0) {
+            def->out_sort_desc = 1;
+            p += 4;
+        } else if (strncasecmp(p, "ASC", 3) == 0) {
+            p += 3;
+        }
+    } else {
+        def->in_sort_ordinal = (uint8)(0x80u | ordinal);
+        def->in_sort_desc = 0;
+        if (strncasecmp(p, "DESC", 4) == 0) {
+            def->in_sort_desc = 1;
+            p += 4;
+        } else if (strncasecmp(p, "ASC", 3) == 0) {
+            p += 3;
+        }
+    }
+    p = graph_skip_inline_space(p);
+    if (*p == ')') {
+        p++;
+    }
+    *pp = p;
+    def->clause_flags |= GRAPH_DDL_SORT_BY;
+    return OG_SUCCESS;
+}
+
+static status_t graph_parse_storage_text(graph_ddl_def_t *def)
+{
+    const char *p = def->storage_text;
+
+    def->slot_profile = 0;
+    while (*p != '\0') {
+        char word[64];
+        p = graph_skip_inline_space(p);
+        if (*p == ',' || *p == '\0') {
+            if (*p == ',') {
+                p++;
+            }
+            continue;
+        }
+        if (!graph_read_ident(&p, word, sizeof(word))) {
+            p++;
+            continue;
+        }
+        if (strcasecmp(word, "SUPER") == 0) {
+            def->clause_flags |= GRAPH_DDL_SUPER_NODE_POLICY;
+            continue;
+        }
+        if (strcasecmp(word, "EDGE_SLOT_PROFILE") == 0) {
+            p = graph_skip_inline_space(p);
+            if (*p == '=') {
+                p++;
+            }
+            if (graph_read_ident(&p, word, sizeof(word))) {
+                if (strcasecmp(word, "COMPACT") == 0) {
+                    def->slot_profile = 1;
+                } else if (strcasecmp(word, "INLINE_8") == 0) {
+                    def->slot_profile = 2;
+                } else if (strcasecmp(word, "INLINE_16") == 0) {
+                    def->slot_profile = 3;
+                } else if (strcasecmp(word, "INLINE_24") == 0) {
+                    def->slot_profile = 4;
+                }
+            }
+            continue;
+        }
+        if (strcasecmp(word, "INLINE") == 0) {
+            p = graph_skip_inline_space(p);
+            if (strncasecmp(p, "PROPERTIES", 10) == 0) {
+                p += 10;
+                OG_RETURN_IFERR(graph_parse_inline_list(&p, GRAPH_INLINE_DIR_VERTEX, def));
+            }
+            continue;
+        }
+        if (strcasecmp(word, "EDGE") == 0 || strcasecmp(word, "OUT") == 0 || strcasecmp(word, "IN") == 0) {
+            uint8 direction = GRAPH_INLINE_DIR_EDGE;
+            char next[64];
+            const char *save = p;
+            if (strcasecmp(word, "OUT") == 0) {
+                direction = GRAPH_INLINE_DIR_OUT;
+            } else if (strcasecmp(word, "IN") == 0) {
+                direction = GRAPH_INLINE_DIR_IN;
+            }
+            if (graph_read_ident(&p, next, sizeof(next))) {
+                if (strcasecmp(next, "INLINE") == 0) {
+                    p = graph_skip_inline_space(p);
+                    if (strncasecmp(p, "PROPERTIES", 10) == 0) {
+                        p += 10;
+                        OG_RETURN_IFERR(graph_parse_inline_list(&p, direction, def));
+                    }
+                    continue;
+                }
+                if (strcasecmp(next, "ADJACENCY") == 0) {
+                    OG_RETURN_IFERR(graph_parse_sort_clause(&p, direction, def));
+                    continue;
+                }
+            }
+            p = save;
+        }
+    }
+    return OG_SUCCESS;
+}
+
 static status_t graph_parse_storage(lex_t *lex, graph_ddl_def_t *def)
 {
     word_t bracket;
@@ -246,18 +721,11 @@ static status_t graph_parse_storage(lex_t *lex, graph_ddl_def_t *def)
         OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "STORAGE options expected");
         return OG_ERROR;
     }
+    graph_copy_sql_text(def->storage_text, sizeof(def->storage_text), bracket.text.str, bracket.text.len);
     if (graph_text_has(&bracket.text.value, "SUPER")) {
         def->clause_flags |= GRAPH_DDL_SUPER_NODE_POLICY;
     }
-    if (graph_text_has(&bracket.text.value, "SORT")) {
-        def->clause_flags |= GRAPH_DDL_SORT_BY;
-    }
-    if (graph_text_has(&bracket.text.value, "INLINE") || graph_text_has(&bracket.text.value, "COMPACT") ||
-        graph_text_has(&bracket.text.value, "INLINE_8") || graph_text_has(&bracket.text.value, "INLINE_16") ||
-        graph_text_has(&bracket.text.value, "INLINE_24")) {
-        def->clause_flags |= GRAPH_DDL_INLINE_PROPERTIES;
-    }
-    return OG_SUCCESS;
+    return graph_parse_storage_text(def);
 }
 
 static status_t graph_parse_partition_keys(lex_t *lex, graph_ddl_def_t *def)

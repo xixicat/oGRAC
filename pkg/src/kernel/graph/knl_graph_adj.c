@@ -28,9 +28,21 @@ status_t graph_adj_scan_packed(const uint8 *page, uint32 page_size, graph_vid_t 
         return OG_ERROR;
     }
     for (i = 0; i < n; i++) {
-        if (graph_packed_read(page, page_size, owner, edge_type, i, &hits[i].neighbor_vid, &hits[i].eid) !=
-            OG_SUCCESS) {
-            return OG_ERROR;
+        {
+            uint8 raw[GRAPH_ENTRY_SIZE_32];
+            uint16 entry_size = GRAPH_ENTRY_SIZE_16;
+            if (graph_packed_read_ex(page, page_size, owner, edge_type, i, &hits[i].neighbor_vid, &hits[i].eid, raw,
+                sizeof(raw), &entry_size) != OG_SUCCESS) {
+                return OG_ERROR;
+            }
+            hits[i].entry_size = entry_size;
+            hits[i].inline_state = 0;
+            memset(hits[i].inline_bytes, 0, sizeof(hits[i].inline_bytes));
+            if (entry_size > GRAPH_ENTRY_SIZE_16) {
+                uint16 n = (uint16)(entry_size - GRAPH_ENTRY_SIZE_16);
+                memcpy(hits[i].inline_bytes, raw + GRAPH_ENTRY_SIZE_16, n);
+                memcpy(&hits[i].inline_state, hits[i].inline_bytes, sizeof(hits[i].inline_state));
+            }
         }
     }
     *count = n;
@@ -58,8 +70,7 @@ status_t graph_adj_scan_direct(const uint8 *page, uint32 page_size, graph_vid_t 
     header = (const graph_adj_data_page_header_t *)(page + GRAPH_PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
     if (header->adj_data_format_version != GRAPH_FORMAT_VERSION_V1 || header->header_bytes != sizeof(*header) ||
         header->owner_vid != owner || header->direction != direction || header->edge_type_id != edge_type ||
-        header->directory_version != 0 || header->entry_format != GRAPH_ENTRY_FORMAT_16 ||
-        header->entry_size != GRAPH_ENTRY_SIZE_16) {
+        header->directory_version != 0 || !graph_entry_size_ok(header->entry_size)) {
         return OG_ERROR;
     }
     if (!graph_direct_next_empty(&header->next_page)) {
@@ -78,12 +89,14 @@ status_t graph_adj_scan_direct(const uint8 *page, uint32 page_size, graph_vid_t 
         if ((slot->flags & 0x0f) == 0 || (slot->flags & 0x02) != 0 || (slot->flags >> 4) != 0) {
             continue;
         }
-        if ((uint32)slot->entry_offset + sizeof(item) > page_size || slot->entry_length != GRAPH_ENTRY_SIZE_16) {
+        if ((uint32)slot->entry_offset + slot->entry_length > page_size ||
+            !graph_entry_size_ok(slot->entry_length)) {
             return OG_ERROR;
         }
         memcpy(&item, page + slot->entry_offset, sizeof(item));
         hits[*count].neighbor_vid = item.neighbor_vid;
         hits[*count].eid = item.eid;
+        hits[*count].entry_size = slot->entry_length;
         (*count)++;
     }
     return OG_SUCCESS;

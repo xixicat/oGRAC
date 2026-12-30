@@ -3,6 +3,58 @@
 
 #include <string.h>
 
+int graph_entry_size_ok(uint16 entry_size)
+{
+    return entry_size == GRAPH_ENTRY_SIZE_16 || entry_size == GRAPH_ENTRY_SIZE_24 ||
+        entry_size == GRAPH_ENTRY_SIZE_32;
+}
+
+uint16 graph_entry_size_of_payload(uint8 payload_bytes)
+{
+    if (payload_bytes == 0) {
+        return GRAPH_ENTRY_SIZE_16;
+    }
+    if (payload_bytes == 8) {
+        return GRAPH_ENTRY_SIZE_24;
+    }
+    if (payload_bytes == 16) {
+        return GRAPH_ENTRY_SIZE_32;
+    }
+    return 0;
+}
+
+uint8 graph_entry_format_of_size(uint16 entry_size)
+{
+    if (entry_size == GRAPH_ENTRY_SIZE_16) {
+        return GRAPH_ENTRY_FORMAT_16;
+    }
+    if (entry_size == GRAPH_ENTRY_SIZE_24) {
+        return GRAPH_ENTRY_FORMAT_24;
+    }
+    if (entry_size == GRAPH_ENTRY_SIZE_32) {
+        return GRAPH_ENTRY_FORMAT_32;
+    }
+    return 0xff;
+}
+
+static void graph_fill_entry(uint8 *dst, uint16 entry_size, graph_vid_t neighbor, graph_eid_t eid, const uint8 *payload,
+    uint16 payload_len)
+{
+    graph_adj_entry_base_t item;
+
+    memset(dst, 0, entry_size);
+    item.neighbor_vid = neighbor;
+    item.eid = eid;
+    memcpy(dst, &item, sizeof(item));
+    if (payload != NULL && payload_len > 0 && entry_size > GRAPH_ENTRY_SIZE_16) {
+        uint16 n = payload_len;
+        if (n > (uint16)(entry_size - GRAPH_ENTRY_SIZE_16)) {
+            n = (uint16)(entry_size - GRAPH_ENTRY_SIZE_16);
+        }
+        memcpy(dst + GRAPH_ENTRY_SIZE_16, payload, n);
+    }
+}
+
 static uint16 graph_shared_header_end(void)
 {
     return (uint16)(GRAPH_PAGE_HEAD_SIZE + sizeof(graph_page_identity_t) + sizeof(graph_adj_dir_page_header_t));
@@ -90,7 +142,8 @@ static int graph_shared_owner_slot(uint8 *page, uint32 page_size, graph_vid_t ow
 }
 
 static status_t graph_packed_compose(const uint8 *old_obj, uint16 old_len, uint32 edge_type, uint16 schema_layout_id,
-    graph_vid_t neighbor, graph_eid_t eid, int drop_eid, uint8 *image, uint16 *image_len)
+    graph_vid_t neighbor, graph_eid_t eid, int drop_eid, uint16 want_size, const uint8 *payload, uint16 payload_len,
+    uint8 sort_key, uint8 sort_desc, uint8 *image, uint16 *image_len)
 {
     graph_shared_owner_header_t owner;
     uint16 cursor = 0;
@@ -118,14 +171,21 @@ static status_t graph_packed_compose(const uint8 *old_obj, uint16 old_len, uint3
         uint32 kept = 0;
 
         memcpy(&list, old_obj + cursor, sizeof(list));
-        bytes = (uint32)sizeof(list) + (uint32)list.entry_count * GRAPH_ENTRY_SIZE_16;
-        if ((uint32)cursor + bytes > old_len || list.entry_size != GRAPH_ENTRY_SIZE_16) {
+        if (!graph_entry_size_ok(list.entry_size)) {
+            return OG_ERROR;
+        }
+        bytes = (uint32)sizeof(list) + (uint32)list.entry_count * list.entry_size;
+        if ((uint32)cursor + bytes > old_len) {
             return OG_ERROR;
         }
         if (list.edge_type_id == edge_type) {
             uint32 original_count = list.entry_count;
+            uint16 entry_size = list.entry_size;
 
             matched = 1;
+            if (want_size != 0 && want_size != entry_size) {
+                return OG_ERROR;
+            }
             if (!drop_eid && original_count >= GRAPH_PACKED_MAX_ENTRIES) {
                 return OG_ERROR;
             }
@@ -137,13 +197,13 @@ static status_t graph_packed_compose(const uint8 *old_obj, uint16 old_len, uint3
             }
             if (drop_eid) {
                 const uint8 *entries = old_obj + cursor + sizeof(list);
-                uint8 kept_entries[GRAPH_PACKED_MAX_ENTRIES * GRAPH_ENTRY_SIZE_16];
+                uint8 kept_entries[GRAPH_PACKED_MAX_ENTRIES * GRAPH_ENTRY_SIZE_32];
                 int saw = 0;
 
                 for (n = 0; n < original_count; n++) {
                     graph_adj_entry_base_t item;
 
-                    memcpy(&item, entries + n * GRAPH_ENTRY_SIZE_16, sizeof(item));
+                    memcpy(&item, entries + n * entry_size, sizeof(item));
                     if (item.eid == eid) {
                         saw = 1;
                         continue;
@@ -151,7 +211,7 @@ static status_t graph_packed_compose(const uint8 *old_obj, uint16 old_len, uint3
                     if (kept >= GRAPH_PACKED_MAX_ENTRIES) {
                         return OG_ERROR;
                     }
-                    memcpy(kept_entries + kept * GRAPH_ENTRY_SIZE_16, &item, sizeof(item));
+                    memcpy(kept_entries + kept * entry_size, entries + n * entry_size, entry_size);
                     kept++;
                 }
                 if (!saw) {
@@ -161,23 +221,22 @@ static status_t graph_packed_compose(const uint8 *old_obj, uint16 old_len, uint3
                 if (kept > 0) {
                     memcpy(image + out, &list, sizeof(list));
                     out = (uint16)(out + sizeof(list));
-                    memcpy(image + out, kept_entries, kept * GRAPH_ENTRY_SIZE_16);
-                    out = (uint16)(out + kept * GRAPH_ENTRY_SIZE_16);
+                    memcpy(image + out, kept_entries, kept * entry_size);
+                    out = (uint16)(out + kept * entry_size);
                 } else if (owner.list_count > 0) {
                     owner.list_count--;
                 }
             } else {
-                graph_adj_entry_base_t item;
+                uint8 item[GRAPH_ENTRY_SIZE_32];
 
                 memcpy(image + out, &list, sizeof(list));
                 out = (uint16)(out + sizeof(list));
                 memcpy(image + out, old_obj + cursor + sizeof(graph_packed_adj_list_header_t),
-                    (list.entry_count - 1u) * GRAPH_ENTRY_SIZE_16);
-                out = (uint16)(out + (list.entry_count - 1u) * GRAPH_ENTRY_SIZE_16);
-                item.neighbor_vid = neighbor;
-                item.eid = eid;
-                memcpy(image + out, &item, sizeof(item));
-                out = (uint16)(out + sizeof(item));
+                    (list.entry_count - 1u) * entry_size);
+                out = (uint16)(out + (list.entry_count - 1u) * entry_size);
+                graph_fill_entry(item, entry_size, neighbor, eid, payload, payload_len);
+                memcpy(image + out, item, entry_size);
+                out = (uint16)(out + entry_size);
             }
         } else {
             if ((uint32)out + bytes > GRAPH_PACKED_MAX_BYTES) {
@@ -190,22 +249,25 @@ static status_t graph_packed_compose(const uint8 *old_obj, uint16 old_len, uint3
     }
     if (!matched && !drop_eid) {
         graph_packed_adj_list_header_t list;
-        graph_adj_entry_base_t item;
+        uint8 item[GRAPH_ENTRY_SIZE_32];
+        uint16 entry_size = want_size == 0 ? GRAPH_ENTRY_SIZE_16 : want_size;
 
-        if ((uint32)out + sizeof(list) + sizeof(item) > GRAPH_PACKED_MAX_BYTES) {
+        if (!graph_entry_size_ok(entry_size) ||
+            (uint32)out + sizeof(list) + entry_size > GRAPH_PACKED_MAX_BYTES) {
             return OG_ERROR;
         }
         memset(&list, 0, sizeof(list));
         list.edge_type_id = edge_type;
         list.schema_layout_id = schema_layout_id;
-        list.entry_size = GRAPH_ENTRY_SIZE_16;
+        list.entry_size = entry_size;
         list.entry_count = 1;
-        item.neighbor_vid = neighbor;
-        item.eid = eid;
+        list.sort_key_id = sort_key;
+        list.sort_desc = sort_desc;
+        graph_fill_entry(item, entry_size, neighbor, eid, payload, payload_len);
         memcpy(image + out, &list, sizeof(list));
         out = (uint16)(out + sizeof(list));
-        memcpy(image + out, &item, sizeof(item));
-        out = (uint16)(out + sizeof(item));
+        memcpy(image + out, item, entry_size);
+        out = (uint16)(out + entry_size);
         owner.list_count++;
     }
     if (out > GRAPH_PACKED_MAX_BYTES || cursor != old_len) {
@@ -284,12 +346,16 @@ static status_t graph_packed_place(uint8 *page, uint32 page_size, uint16 slot_in
 }
 
 static status_t graph_packed_new_image(graph_vid_t owner, uint32 edge_type, uint16 schema_layout_id,
-    graph_vid_t neighbor, graph_eid_t eid, uint8 *image, uint16 *image_len)
+    graph_vid_t neighbor, graph_eid_t eid, uint16 entry_size, const uint8 *payload, uint16 payload_len, uint8 sort_key,
+    uint8 sort_desc, uint8 *image, uint16 *image_len)
 {
     graph_shared_owner_header_t owner_hdr;
     graph_packed_adj_list_header_t list;
-    graph_adj_entry_base_t item;
+    uint8 item[GRAPH_ENTRY_SIZE_32];
 
+    if (!graph_entry_size_ok(entry_size)) {
+        return OG_ERROR;
+    }
     memset(&owner_hdr, 0, sizeof(owner_hdr));
     memset(&list, 0, sizeof(list));
     owner_hdr.owner_vid = owner;
@@ -297,19 +363,28 @@ static status_t graph_packed_new_image(graph_vid_t owner, uint32 edge_type, uint
     owner_hdr.total_edge_count = 1;
     list.edge_type_id = edge_type;
     list.schema_layout_id = schema_layout_id;
-    list.entry_size = GRAPH_ENTRY_SIZE_16;
+    list.entry_size = entry_size;
     list.entry_count = 1;
-    item.neighbor_vid = neighbor;
-    item.eid = eid;
+    list.sort_key_id = sort_key;
+    list.sort_desc = sort_desc;
+    graph_fill_entry(item, entry_size, neighbor, eid, payload, payload_len);
     memcpy(image, &owner_hdr, sizeof(owner_hdr));
     memcpy(image + sizeof(owner_hdr), &list, sizeof(list));
-    memcpy(image + sizeof(owner_hdr) + sizeof(list), &item, sizeof(item));
-    *image_len = (uint16)(sizeof(owner_hdr) + sizeof(list) + sizeof(item));
+    memcpy(image + sizeof(owner_hdr) + sizeof(list), item, entry_size);
+    *image_len = (uint16)(sizeof(owner_hdr) + sizeof(list) + entry_size);
     return OG_SUCCESS;
 }
 
 status_t graph_packed_put(uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, uint16 schema_layout_id,
     graph_vid_t neighbor, graph_eid_t eid, uint16 *object_slot)
+{
+    return graph_packed_put_ex(page, page_size, owner, edge_type, schema_layout_id, neighbor, eid, GRAPH_ENTRY_SIZE_16,
+        NULL, 0, 0, 0, object_slot);
+}
+
+status_t graph_packed_put_ex(uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, uint16 schema_layout_id,
+    graph_vid_t neighbor, graph_eid_t eid, uint16 entry_size, const uint8 *payload, uint16 payload_len, uint8 sort_key,
+    uint8 sort_desc, uint16 *object_slot)
 {
     graph_adj_dir_page_header_t *header = graph_shared_header(page, page_size);
     uint8 image[GRAPH_PACKED_MAX_BYTES];
@@ -327,7 +402,8 @@ status_t graph_packed_put(uint8 *page, uint32 page_size, graph_vid_t owner, uint
     }
     memcpy(saved, page, page_size);
     if (!graph_shared_owner_slot(page, page_size, owner, &slot_index)) {
-        (void)graph_packed_new_image(owner, edge_type, schema_layout_id, neighbor, eid, image, &image_len);
+        (void)graph_packed_new_image(owner, edge_type, schema_layout_id, neighbor, eid, entry_size, payload,
+            payload_len, sort_key, sort_desc, image, &image_len);
         status = graph_packed_place(page, page_size, 0, 1, image, image_len);
         if (status != OG_SUCCESS) {
             memcpy(page, saved, page_size);
@@ -341,7 +417,8 @@ status_t graph_packed_put(uint8 *page, uint32 page_size, graph_vid_t owner, uint
 
         if (slot == NULL ||
             graph_packed_compose(page + slot->object_offset, slot->object_length, edge_type, schema_layout_id,
-                neighbor, eid, 0, image, &image_len) != OG_SUCCESS) {
+                neighbor, eid, 0, entry_size, payload, payload_len, sort_key, sort_desc, image, &image_len) !=
+            OG_SUCCESS) {
             return OG_ERROR;
         }
         status = graph_packed_place(page, page_size, slot_index, 0, image, image_len);
@@ -493,9 +570,41 @@ status_t graph_packed_read(const uint8 *page, uint32 page_size, graph_vid_t owne
     if (list == NULL || index >= list->entry_count || entries == NULL) {
         return OG_ERROR;
     }
-    memcpy(&item, entries + index * GRAPH_ENTRY_SIZE_16, sizeof(item));
+    if (!graph_entry_size_ok(list->entry_size)) {
+        return OG_ERROR;
+    }
+    memcpy(&item, entries + index * list->entry_size, sizeof(item));
     *neighbor = item.neighbor_vid;
     *eid = item.eid;
+    return OG_SUCCESS;
+}
+
+status_t graph_packed_read_ex(const uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, uint32 index,
+    graph_vid_t *neighbor, graph_eid_t *eid, uint8 *entry, uint16 entry_cap, uint16 *entry_size)
+{
+    uint16 slot_index = 0;
+    graph_adj_object_slot_t *slot = NULL;
+    const uint8 *entries = NULL;
+    const graph_packed_adj_list_header_t *list = NULL;
+    graph_adj_entry_base_t item;
+
+    if (neighbor == NULL || eid == NULL || !graph_shared_owner_slot((uint8 *)page, page_size, owner, &slot_index)) {
+        return OG_ERROR;
+    }
+    slot = graph_shared_slot((uint8 *)page, page_size, slot_index);
+    list = graph_packed_find_list(page + slot->object_offset, slot->object_length, edge_type, &entries);
+    if (list == NULL || index >= list->entry_count || entries == NULL || !graph_entry_size_ok(list->entry_size)) {
+        return OG_ERROR;
+    }
+    memcpy(&item, entries + index * list->entry_size, sizeof(item));
+    *neighbor = item.neighbor_vid;
+    *eid = item.eid;
+    if (entry_size != NULL) {
+        *entry_size = list->entry_size;
+    }
+    if (entry != NULL && entry_cap >= list->entry_size) {
+        memcpy(entry, entries + index * list->entry_size, list->entry_size);
+    }
     return OG_SUCCESS;
 }
 
@@ -520,11 +629,64 @@ status_t graph_packed_overwrite(uint8 *page, uint32 page_size, graph_vid_t owner
     }
     item.neighbor_vid = neighbor;
     item.eid = eid;
-    memcpy((uint8 *)entries + index * GRAPH_ENTRY_SIZE_16, &item, sizeof(item));
+    if (!graph_entry_size_ok(list->entry_size)) {
+        return OG_ERROR;
+    }
+    memcpy((uint8 *)entries + index * list->entry_size, &item, sizeof(item));
     if (slot->object_offset != before_off) {
         return OG_ERROR;
     }
     return OG_SUCCESS;
+}
+
+status_t graph_packed_overwrite_payload(uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type,
+    graph_eid_t eid, const uint8 *payload, uint16 payload_len)
+{
+    uint32 count = 0;
+    uint32 i;
+
+    if (graph_packed_count(page, page_size, owner, edge_type, &count) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    for (i = 0; i < count; i++) {
+        graph_vid_t neighbor = 0;
+        graph_eid_t got = 0;
+        uint8 raw[GRAPH_ENTRY_SIZE_32];
+        uint16 entry_size = GRAPH_ENTRY_SIZE_16;
+        uint16 slot_index = 0;
+        graph_adj_object_slot_t *slot = NULL;
+        const uint8 *entries = NULL;
+        graph_packed_adj_list_header_t *list;
+
+        if (graph_packed_read_ex(page, page_size, owner, edge_type, i, &neighbor, &got, raw, sizeof(raw),
+            &entry_size) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+        if (got != eid) {
+            continue;
+        }
+        if (!graph_shared_owner_slot(page, page_size, owner, &slot_index)) {
+            return OG_ERROR;
+        }
+        slot = graph_shared_slot(page, page_size, slot_index);
+        list = graph_packed_find_list(page + slot->object_offset, slot->object_length, edge_type, &entries);
+        if (list == NULL || entry_size <= GRAPH_ENTRY_SIZE_16) {
+            return OG_SUCCESS;
+        }
+        {
+            uint16 n = payload_len;
+            uint8 *dst = (uint8 *)entries + i * list->entry_size + GRAPH_ENTRY_SIZE_16;
+            if (n > (uint16)(list->entry_size - GRAPH_ENTRY_SIZE_16)) {
+                n = (uint16)(list->entry_size - GRAPH_ENTRY_SIZE_16);
+            }
+            memset(dst, 0, list->entry_size - GRAPH_ENTRY_SIZE_16);
+            if (payload != NULL && n > 0) {
+                memcpy(dst, payload, n);
+            }
+        }
+        return OG_SUCCESS;
+    }
+    return OG_ERROR;
 }
 
 status_t graph_packed_remove(uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, graph_eid_t eid)
@@ -556,8 +718,8 @@ status_t graph_packed_remove(uint8 *page, uint32 page_size, graph_vid_t owner, u
         return OG_SUCCESS;
     }
     memcpy(saved, page, page_size);
-    if (graph_packed_compose(page + slot->object_offset, slot->object_length, edge_type, 0, 0, eid, 1, image,
-            &image_len) != OG_SUCCESS) {
+    if (graph_packed_compose(page + slot->object_offset, slot->object_length, edge_type, 0, 0, eid, 1, 0, NULL, 0, 0,
+            0, image, &image_len) != OG_SUCCESS) {
         return OG_ERROR;
     }
     if (graph_packed_place(page, page_size, slot_index, 0, image, image_len) != OG_SUCCESS) {

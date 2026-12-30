@@ -108,6 +108,135 @@ int main(void)
         left_n + right_n != 33 || left_n == 0 || right_n == 0) {
         return fail("split scan");
     }
+    {
+        uint8 ordered[GRAPH_PAGE_SIZE_8K];
+        graph_page_identity_t ordered_id;
+        graph_adj_hit_t ordered_hits[8];
+        uint32 ordered_n = 0;
+        uint32 keys[5] = { 10, 30, 20, 50, 40 };
+        uint32 expect[5] = { 50, 40, 30, 20, 10 };
+        fill_identity(&ordered_id, 3, GRAPH_SEG_ADJ_DATA);
+        if (graph_data_format_ex(ordered, sizeof(ordered), owner, GRAPH_ADJ_DIR_OUT, 7, 1, 1, GRAPH_ENTRY_SIZE_32,
+            GRAPH_ENTRY_FORMAT_32, 0x80, 1, &ordered_id) != OG_SUCCESS) {
+            return fail("ordered format");
+        }
+        for (i = 0; i < 5; i++) {
+            uint8 payload[16];
+            uint16 bitmap = 1;
+            int32 key = (int32)keys[i];
+            memset(payload, 0, sizeof(payload));
+            memcpy(payload, &bitmap, sizeof(bitmap));
+            memcpy(payload + 2, &key, sizeof(key));
+            if (graph_data_append_exw(ordered, sizeof(ordered), 300 + i, 3000 + i, payload, 16, 1, 1, key, 1, 4) !=
+                OG_SUCCESS) {
+                return fail("ordered append");
+            }
+        }
+        if (graph_data_scan(ordered, sizeof(ordered), owner, GRAPH_ADJ_DIR_OUT, 7, 1, ordered_hits, 8, &ordered_n) !=
+            OG_SUCCESS || ordered_n != 5) {
+            return fail("ordered scan");
+        }
+        for (i = 0; i < 5; i++) {
+            int32 key = 0;
+            memcpy(&key, ordered_hits[i].inline_bytes + 2, sizeof(key));
+            if ((uint32)key != expect[i]) {
+                return fail("ordered desc");
+            }
+        }
+        {
+            uint8 split_page[GRAPH_PAGE_SIZE_8K];
+            graph_page_identity_t split_id;
+            graph_adj_hit_t left_hits[8];
+            graph_adj_hit_t right_hits[8];
+            uint32 left_n = 0;
+            uint32 right_n = 0;
+            fill_identity(&split_id, 4, GRAPH_SEG_ADJ_DATA);
+            if (graph_data_split_ex(ordered, sizeof(ordered), split_page, sizeof(split_page), &split_id, 1, 4) !=
+                OG_SUCCESS) {
+                return fail("ordered split");
+            }
+            if (graph_data_scan(ordered, sizeof(ordered), owner, GRAPH_ADJ_DIR_OUT, 7, 1, left_hits, 8, &left_n) !=
+                OG_SUCCESS ||
+                graph_data_scan(split_page, sizeof(split_page), owner, GRAPH_ADJ_DIR_OUT, 7, 1, right_hits, 8,
+                    &right_n) != OG_SUCCESS ||
+                left_n + right_n != 5 || left_n == 0 || right_n == 0) {
+                return fail("ordered split scan");
+            }
+            for (i = 1; i < left_n; i++) {
+                int32 prev = 0;
+                int32 cur = 0;
+                memcpy(&prev, left_hits[i - 1].inline_bytes + 2, sizeof(prev));
+                memcpy(&cur, left_hits[i].inline_bytes + 2, sizeof(cur));
+                if (prev < cur) {
+                    return fail("ordered split left");
+                }
+            }
+            for (i = 1; i < right_n; i++) {
+                int32 prev = 0;
+                int32 cur = 0;
+                memcpy(&prev, right_hits[i - 1].inline_bytes + 2, sizeof(prev));
+                memcpy(&cur, right_hits[i].inline_bytes + 2, sizeof(cur));
+                if (prev < cur) {
+                    return fail("ordered split right");
+                }
+            }
+        }
+        {
+            uint8 full[GRAPH_PAGE_SIZE_8K];
+            uint8 split_page[GRAPH_PAGE_SIZE_8K];
+            graph_page_identity_t full_id;
+            graph_page_identity_t split_id;
+            uint32 filled = 0;
+            uint32 again = 0;
+            fill_identity(&full_id, 5, GRAPH_SEG_ADJ_DATA);
+            fill_identity(&split_id, 6, GRAPH_SEG_ADJ_DATA);
+            if (graph_data_format_ex(full, sizeof(full), owner, GRAPH_ADJ_DIR_OUT, 7, 1, 1, GRAPH_ENTRY_SIZE_32,
+                GRAPH_ENTRY_FORMAT_32, 0x80, 1, &full_id) != OG_SUCCESS) {
+                return fail("split refill format");
+            }
+            for (i = 0; i < 400; i++) {
+                uint8 payload[16];
+                uint16 bitmap = 1;
+                int32 key = (int32)(1000 + i);
+                status_t st;
+                memset(payload, 0, sizeof(payload));
+                memcpy(payload, &bitmap, sizeof(bitmap));
+                memcpy(payload + 2, &key, sizeof(key));
+                st = graph_data_append_exw(full, sizeof(full), 400 + i, 4000 + i, payload, 16, 1, 1, key, 1, 4);
+                if (st == OG_EAGAIN) {
+                    break;
+                }
+                if (st != OG_SUCCESS) {
+                    return fail("split refill append");
+                }
+                filled++;
+            }
+            if (filled < 40 || graph_data_split_ex(full, sizeof(full), split_page, sizeof(split_page), &split_id, 1,
+                4) != OG_SUCCESS) {
+                return fail("split refill split");
+            }
+            for (i = 0; i < 400; i++) {
+                uint8 payload[16];
+                uint16 bitmap = 1;
+                int32 key = (int32)(2000 + i);
+                status_t st;
+                memset(payload, 0, sizeof(payload));
+                memcpy(payload, &bitmap, sizeof(bitmap));
+                memcpy(payload + 2, &key, sizeof(key));
+                st = graph_data_append_exw(full, sizeof(full), 800 + i, 8000 + i, payload, 16, 1, 1, key, 1, 4);
+                if (st == OG_EAGAIN) {
+                    break;
+                }
+                if (st != OG_SUCCESS) {
+                    return fail("split refill again");
+                }
+                again++;
+            }
+            if (again < filled / 4) {
+                return fail("split refill space");
+            }
+        }
+    }
     printf("graph excl ok\n");
     return 0;
 }

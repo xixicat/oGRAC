@@ -23,6 +23,7 @@
  * -------------------------------------------------------------------------
  */
 #include "knl_graph_dc.h"
+#include "knl_graph_inline.h"
 #include "knl_graph_catalog.h"
 #include "knl_database.h"
 #include "knl_extern_table_defs.h"
@@ -32,6 +33,9 @@
 #include "cm_row.h"
 #include "cm_error.h"
 #include "dml_defs.h"
+
+#include <stdio.h>
+#include <string.h>
 
 typedef status_t (*graph_row_fn)(knl_cursor_t *cursor, void *ctx, bool32 *done);
 
@@ -479,6 +483,7 @@ typedef struct st_graph_layout_ctx {
     bool32 found;
     uint32 slot_size;
     uint32 status;
+    graph_layout_ref_t ref;
 } graph_layout_ctx_t;
 
 static status_t graph_find_layout_row(knl_cursor_t *cursor, void *ctx, bool32 *done)
@@ -492,6 +497,16 @@ static status_t graph_find_layout_row(knl_cursor_t *cursor, void *ctx, bool32 *d
     find->found = OG_TRUE;
     find->slot_size = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_SLOT_SIZE);
     find->status = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_STATUS);
+    find->ref.slot_size = find->slot_size;
+    find->ref.status = find->status;
+    find->ref.edge_inline_bytes = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_EDGE_INLINE_BYTES);
+    find->ref.out_inline_bytes = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_OUT_INLINE_BYTES);
+    find->ref.in_inline_bytes = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_IN_INLINE_BYTES);
+    find->ref.hash_algo_version = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_HASH_ALGO_VERSION);
+    find->ref.out_sort_ordinal = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_OUT_SORT_ORDINAL);
+    find->ref.in_sort_ordinal = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_IN_SORT_ORDINAL);
+    find->ref.out_sort_desc = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_OUT_SORT_DESC);
+    find->ref.in_sort_desc = graph_col_uint32(cursor, SYS_GRAPH_SCHEMA_LAYOUT_COL_IN_SORT_DESC);
     *done = OG_TRUE;
     return OG_SUCCESS;
 }
@@ -506,6 +521,7 @@ status_t graph_dc_get_layout(knl_handle_t handle, uint32 graph_id, uint32 layout
     ctx.found = OG_FALSE;
     ctx.slot_size = 0;
     ctx.status = 0;
+    memset(&ctx.ref, 0, sizeof(ctx.ref));
     *found = OG_FALSE;
     OG_RETURN_IFERR(graph_for_each_row((knl_session_t *)handle, SYS_GRAPH_SCHEMA_LAYOUT_ID, OG_TRUE,
         graph_find_layout_row, &ctx));
@@ -514,6 +530,121 @@ status_t graph_dc_get_layout(knl_handle_t handle, uint32 graph_id, uint32 layout
         *slot_size = ctx.slot_size;
         *status = ctx.status;
     }
+    return OG_SUCCESS;
+}
+
+status_t graph_dc_get_layout_ref(knl_handle_t handle, uint32 graph_id, uint32 layout_id, bool32 *found,
+    graph_layout_ref_t *ref)
+{
+    graph_layout_ctx_t ctx;
+
+    ctx.graph_id = graph_id;
+    ctx.layout_id = layout_id;
+    ctx.found = OG_FALSE;
+    ctx.slot_size = 0;
+    ctx.status = 0;
+    memset(&ctx.ref, 0, sizeof(ctx.ref));
+    *found = OG_FALSE;
+    OG_RETURN_IFERR(graph_for_each_row((knl_session_t *)handle, SYS_GRAPH_SCHEMA_LAYOUT_ID, OG_TRUE,
+        graph_find_layout_row, &ctx));
+    *found = ctx.found;
+    if (ctx.found && ref != NULL) {
+        *ref = ctx.ref;
+    }
+    return OG_SUCCESS;
+}
+
+typedef struct st_graph_proj_ctx {
+    uint32 graph_id;
+    uint32 layout_id;
+    uint8 direction;
+    graph_inline_proj_t *out;
+    uint32 cap;
+    uint32 count;
+} graph_proj_ctx_t;
+
+static void graph_col_text(knl_cursor_t *cursor, uint32 id, char *dst, uint32 cap)
+{
+    uint32 n;
+
+    dst[0] = '\0';
+    if (CURSOR_COLUMN_SIZE(cursor, id) == OG_NULL_VALUE_LEN || cap == 0) {
+        return;
+    }
+    n = CURSOR_COLUMN_SIZE(cursor, id);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(dst, CURSOR_COLUMN_DATA(cursor, id), n);
+    dst[n] = '\0';
+}
+
+static status_t graph_find_proj_row(knl_cursor_t *cursor, void *ctx, bool32 *done)
+{
+    graph_proj_ctx_t *find = (graph_proj_ctx_t *)ctx;
+    graph_inline_proj_t *item;
+    uint32 ordinal;
+
+    (void)done;
+    if (graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_GRAPH_ID) != find->graph_id ||
+        graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_SCHEMA_LAYOUT_ID) != find->layout_id ||
+        graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_DIRECTION) != find->direction) {
+        return OG_SUCCESS;
+    }
+    ordinal = graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_ORDINAL);
+    if (ordinal >= find->cap) {
+        return OG_SUCCESS;
+    }
+    item = &find->out[ordinal];
+    memset(item, 0, sizeof(*item));
+    item->ordinal = (uint8)ordinal;
+    item->target_type = (uint8)graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_TARGET_TYPE);
+    item->encoded_width = (uint8)graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_ENCODED_WIDTH);
+    item->base_kind = (uint8)graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_BASE_KIND);
+    item->unit = (uint8)graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_UNIT);
+    item->overflow = (uint8)graph_col_uint32(cursor, SYS_GRAPH_INLINE_PROJ_COL_OVERFLOW);
+    if (CURSOR_COLUMN_SIZE(cursor, SYS_GRAPH_INLINE_PROJ_COL_BASE_INT) == sizeof(int64)) {
+        item->base_int = *(int64 *)CURSOR_COLUMN_DATA(cursor, SYS_GRAPH_INLINE_PROJ_COL_BASE_INT);
+        item->base_time_us = item->base_int;
+    }
+    graph_col_text(cursor, SYS_GRAPH_INLINE_PROJ_COL_EXPRESSION_TEXT, item->expression_text,
+        sizeof(item->expression_text));
+    {
+        char base_time[64];
+        graph_col_text(cursor, SYS_GRAPH_INLINE_PROJ_COL_BASE_TIME_TEXT, base_time, sizeof(base_time));
+        if (base_time[0] != '\0') {
+            (void)graph_inline_parse_time_us(base_time, &item->base_time_us);
+        }
+    }
+    if (item->expression_text[0] != '\0') {
+        graph_inline_alias_from_expr(item->expression_text, item->property_name, sizeof(item->property_name));
+    }
+    item->is_direct = 1;
+    if (ordinal + 1 > find->count) {
+        find->count = ordinal + 1;
+    }
+    return OG_SUCCESS;
+}
+
+status_t graph_dc_load_inline_proj(knl_handle_t handle, uint32 graph_id, uint32 layout_id, uint8 direction,
+    graph_inline_proj_t *out, uint32 cap, uint32 *count)
+{
+    graph_proj_ctx_t ctx;
+
+    if (out == NULL || count == NULL || cap == 0) {
+        return OG_ERROR;
+    }
+    memset(out, 0, sizeof(*out) * cap);
+    ctx.graph_id = graph_id;
+    ctx.layout_id = layout_id;
+    ctx.direction = direction;
+    ctx.out = out;
+    ctx.cap = cap;
+    ctx.count = 0;
+    *count = 0;
+    OG_RETURN_IFERR(graph_for_each_row((knl_session_t *)handle, SYS_GRAPH_INLINE_PROJ_ID, OG_FALSE,
+        graph_find_proj_row, &ctx));
+    *count = ctx.count;
     return OG_SUCCESS;
 }
 

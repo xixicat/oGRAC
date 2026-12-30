@@ -24,6 +24,7 @@
  */
 #include "knl_graph_vertex.h"
 #include "knl_graph_edge.h"
+#include "knl_graph_inline.h"
 
 #include "knl_graph_segment_internal.h"
 #include "knl_graph_redo.h"
@@ -56,6 +57,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 typedef char graph_itl_width_ok[(sizeof(pcr_itl_t) == GRAPH_PCR_ITL_SIZE) ? 1 : -1];
 
@@ -1805,6 +1807,59 @@ status_t graph_create_vertex(knl_handle_t handle, graph_ddl_def_t *def, graph_vi
         status = graph_alloc_vertex_slot(&seg, graph_slot_size_of(&graph), label_set_id,
             (uint16)type_ref.schema_layout_id, &logical, &slot_id, &physical, vid);
         cm_spin_unlock(&g_vertex_alloc_lock);
+    }
+    if (status == OG_SUCCESS && graph_slot_size_of(&graph) > 48 && def->inline_count > 0) {
+        graph_inline_proj_t proj[8];
+        uint32 nproj = 0;
+        uint8 values[16];
+        uint16 written = 0;
+        uint8 states[8];
+        uint8 packed[8 * GRAPH_INLINE_VALUE_MAX];
+        uint16 bitmap = 0;
+        uint32 pi;
+        memset(proj, 0, sizeof(proj));
+        memset(values, 0, sizeof(values));
+        memset(states, 0, sizeof(states));
+        memset(packed, 0, sizeof(packed));
+        if (graph_dc_load_inline_proj(session, graph.graph_id, type_ref.schema_layout_id, GRAPH_INLINE_DIR_VERTEX, proj,
+            8, &nproj) == OG_SUCCESS && nproj > 0) {
+            for (pi = 0; pi < nproj; pi++) {
+                const char *text = NULL;
+                uint32 pj;
+                uint16 state = GRAPH_INLINE_STATE_NULL;
+                for (pj = 0; pj < def->prop_count; pj++) {
+                    if (strcasecmp(def->props[pj].name, proj[pi].property_name) == 0) {
+                        text = def->props[pj].value;
+                        break;
+                    }
+                }
+                if (text != NULL) {
+                    if (graph_inline_encode_int(proj[pi].target_type, (int64)strtoll(text, NULL, 10), proj[pi].base_int,
+                        proj[pi].overflow, packed + pi * GRAPH_INLINE_VALUE_MAX, proj[pi].encoded_width, &state) !=
+                        OG_SUCCESS) {
+                        status = OG_ERROR;
+                        break;
+                    }
+                    states[pi] = (uint8)state;
+                    bitmap = graph_inline_state_set(bitmap, (uint8)pi, states[pi]);
+                }
+            }
+            if (status == OG_SUCCESS) {
+                (void)graph_inline_pack_values(proj, (uint8)nproj, states, packed, values, sizeof(values), &written);
+                buf_enter_page(session, physical, LATCH_MODE_X, ENTER_PAGE_NORMAL);
+                {
+                    uint8 *slot = graph_slot_bytes((uint8 *)CURR_PAGE(session), DEFAULT_PAGE_SIZE(session), slot_id);
+                    graph_vertex_slot_0_t *base = (graph_vertex_slot_0_t *)slot;
+                    if (slot != NULL && written > 0) {
+                        memcpy(slot + 48, values, written);
+                        if (base != NULL) {
+                            base->meta.inline_property_state_bitmap = bitmap;
+                        }
+                    }
+                }
+                buf_leave_page(session, OG_TRUE);
+            }
+        }
     }
     if (status == OG_SUCCESS) {
         status = graph_make_table_name(prop_name, sizeof(prop_name), "GVT", graph.graph_id);

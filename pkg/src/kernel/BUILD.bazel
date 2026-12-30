@@ -41,6 +41,7 @@ cc_library (
         "graph/knl_graph_packed.c",
         "graph/knl_graph_excl.c",
         "graph/knl_graph_adj.c",
+        "graph/knl_graph_inline.c",
         "graph/knl_graph_edgeimg.c",
         "graph/knl_graph_edge.c",
         "graph/knl_graph_vertex.c",

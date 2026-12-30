@@ -90,8 +90,8 @@ static void check_ordinal(void)
 static void check_unsupported(void)
 {
     expect_status("no clause", graph_ddl_reject_unsupported(0), OG_SUCCESS);
-    expect_status("inline", graph_ddl_reject_unsupported(GRAPH_DDL_INLINE_PROPERTIES), OG_ERROR);
-    expect_status("sort", graph_ddl_reject_unsupported(GRAPH_DDL_SORT_BY), OG_ERROR);
+    expect_status("inline", graph_ddl_reject_unsupported(GRAPH_DDL_INLINE_PROPERTIES), OG_SUCCESS);
+    expect_status("sort", graph_ddl_reject_unsupported(GRAPH_DDL_SORT_BY), OG_SUCCESS);
     expect_status("super node", graph_ddl_reject_unsupported(GRAPH_DDL_SUPER_NODE_POLICY), OG_ERROR);
     expect_status("all three",
         graph_ddl_reject_unsupported(GRAPH_DDL_INLINE_PROPERTIES | GRAPH_DDL_SORT_BY | GRAPH_DDL_SUPER_NODE_POLICY),
