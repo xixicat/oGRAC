@@ -119,7 +119,10 @@ status_t graph_edge_alloc(uint8 *page, uint32 page_size, uint16 *slot_id, uint8 
     n = start;
     for (scanned = 0; scanned < slots; scanned++) {
         if (graph_edge_bit(page, header, n) == 0) {
-            break;
+            body = (graph_edge_slot_0_t *)graph_edge_slot_bytes(page, page_size, n);
+            if (body != NULL && body->meta.generation != 0xFFFFu) {
+                break;
+            }
         }
         n = (uint16)((n + 1u) % slots);
     }
@@ -130,9 +133,12 @@ status_t graph_edge_alloc(uint8 *page, uint32 page_size, uint16 *slot_id, uint8 
     if (body == NULL) {
         return OG_ERROR;
     }
-    memset(body, 0, header->slot_size);
+    {
+        uint16 generation = body->meta.generation;
+        memset(body, 0, header->slot_size);
+        body->meta.generation = generation == 0 ? 1 : (uint16)(generation + 1u);
+    }
     body->meta.flags = GRAPH_EDGE_M_ALLOCATED | GRAPH_EDGE_M_OUT_COPY | GRAPH_EDGE_M_IN_COPY;
-    body->meta.generation = 1;
     body->meta.edge_type_id = header->edge_type_id;
     body->meta.schema_layout_id = header->schema_layout_id;
     body->meta.itl_id = itl_id;
@@ -211,5 +217,31 @@ status_t graph_edge_apply_undo(uint8 *page, uint32 page_size, uint16 slot_id, ui
     }
     header->used_slots = used_slots;
     header->free_hint = free_hint;
+    return OG_SUCCESS;
+}
+
+status_t graph_edge_reclaim_slot(uint8 *page, uint32 page_size, uint16 slot_id, int retire)
+{
+    graph_edge_page_header_t *header = NULL;
+    graph_edge_slot_0_t *body = NULL;
+
+    if (!graph_edge_ready(page, page_size, &header) || slot_id >= header->slots_per_page) {
+        return OG_ERROR;
+    }
+    body = (graph_edge_slot_0_t *)graph_edge_slot_bytes(page, page_size, slot_id);
+    if (body == NULL || graph_edge_bit(page, header, slot_id) == 0) {
+        return OG_ERROR;
+    }
+    if (retire) {
+        body->meta.flags = (uint16)(body->meta.flags | GRAPH_EDGE_FLAG_RETIRED);
+        return OG_SUCCESS;
+    }
+    graph_edge_set_bit(page, header, slot_id, 0);
+    if (header->used_slots > 0) {
+        header->used_slots--;
+    }
+    if (header->free_hint == UINT16_MAX || slot_id < header->free_hint) {
+        header->free_hint = slot_id;
+    }
     return OG_SUCCESS;
 }

@@ -2,6 +2,7 @@
 
 #include "knl_graph_layout.h"
 #include "knl_graph_inline.h"
+#include "knl_graph_slot.h"
 
 #include <string.h>
 
@@ -531,14 +532,6 @@ status_t graph_data_append_exw(uint8 *page, uint32 page_size, graph_vid_t neighb
         memcpy(saved_order, prev, (uint32)saved_n * sizeof(uint16));
     }
     extra = sorted ? 2 : 0;
-    need = (uint16)(header->entry_size + sizeof(graph_adj_slot_t) + extra);
-    if ((uint32)header->free_begin + need > header->free_end) {
-        return OG_EAGAIN;
-    }
-    slot = graph_data_slot(page, page_size, header->slot_count);
-    if (slot == NULL) {
-        return OG_ERROR;
-    }
     memset(item, 0, sizeof(item));
     {
         graph_adj_entry_base_t base;
@@ -552,6 +545,74 @@ status_t graph_data_append_exw(uint8 *page, uint32 page_size, graph_vid_t neighb
             n = (uint16)(header->entry_size - GRAPH_ENTRY_SIZE_16);
         }
         memcpy(item + GRAPH_ENTRY_SIZE_16, payload, n);
+    }
+    {
+        uint16 reuse = header->slot_count;
+        uint16 i;
+        for (i = 0; i < header->slot_count; i++) {
+            graph_adj_slot_t *held = graph_data_slot(page, page_size, i);
+            if (held != NULL && (held->flags & GRAPH_OBJ_ST_ALLOCATED) == 0 && held->generation != 0xFFFFu) {
+                reuse = i;
+                break;
+            }
+        }
+        need = (uint16)(header->entry_size + extra + (reuse == header->slot_count ? sizeof(graph_adj_slot_t) : 0));
+        if ((uint32)header->free_begin + need > header->free_end) {
+            return OG_EAGAIN;
+        }
+        slot = graph_data_slot(page, page_size, reuse);
+        if (slot == NULL) {
+            return OG_ERROR;
+        }
+        if (reuse < header->slot_count) {
+            uint16 next_gen = (uint16)(slot->generation + 1u);
+            if (slot->generation == 0xFFFFu || next_gen == 0) {
+                return OG_ERROR;
+            }
+            memcpy(page + header->free_begin, item, header->entry_size);
+            slot->entry_offset = header->free_begin;
+            slot->entry_length = header->entry_size;
+            slot->generation = next_gen;
+            slot->itl_id = 0;
+            slot->flags = GRAPH_OBJ_ST_ALLOCATED;
+            header->free_begin = (uint16)(header->free_begin + header->entry_size);
+            header->live_count++;
+            if (sorted) {
+                uint16 *order;
+                uint16 pos = header->ordered_count;
+                uint8 desc = sort_desc;
+                header->ordered_count++;
+                header->free_end = (uint16)(graph_excl_itl_limit(page_size, GRAPH_DATA_ITL_CAPACITY) -
+                    header->slot_count * sizeof(graph_adj_slot_t) - header->ordered_count * 2u);
+                order = graph_data_order(page, page_size, header);
+                if (order == NULL) {
+                    return OG_ERROR;
+                }
+                if (saved_n > 0) {
+                    memmove(order, saved_order, (uint32)saved_n * sizeof(uint16));
+                }
+                for (i = 0; i + 1 < header->ordered_count; i++) {
+                    int64 held_key = graph_data_slot_key(page, page_size, order[i], sort_width);
+                    int take = 0;
+                    if (sort_state == GRAPH_INLINE_STATE_NULL) {
+                        take = desc ? (i == 0) : 0;
+                    } else if (desc) {
+                        take = sort_key > held_key;
+                    } else {
+                        take = sort_key < held_key;
+                    }
+                    if (take) {
+                        pos = i;
+                        break;
+                    }
+                }
+                for (i = header->ordered_count - 1; i > pos; i--) {
+                    order[i] = order[i - 1];
+                }
+                order[pos] = reuse;
+            }
+            return OG_SUCCESS;
+        }
     }
     memcpy(page + header->free_begin, item, header->entry_size);
     slot->entry_offset = header->free_begin;
@@ -1078,6 +1139,133 @@ static status_t graph_promote_collect(const uint8 *packed, uint32 packed_size, g
     *count = n;
     (void)edge_type;
     return OG_SUCCESS;
+}
+
+uint16 graph_data_itl_limit(uint32 page_size)
+{
+    return graph_excl_itl_limit(page_size, GRAPH_DATA_ITL_CAPACITY);
+}
+
+status_t graph_data_slot_generation(const uint8 *page, uint32 page_size, uint16 slot_id, uint16 *generation)
+{
+    const graph_adj_data_page_header_t *header = graph_data_header((uint8 *)page, page_size);
+    const graph_adj_slot_t *slot;
+
+    if (header == NULL || generation == NULL || slot_id >= header->slot_count) {
+        return OG_ERROR;
+    }
+    slot = graph_data_slot((uint8 *)page, page_size, slot_id);
+    if (slot == NULL) {
+        return OG_ERROR;
+    }
+    *generation = slot->generation;
+    return OG_SUCCESS;
+}
+
+status_t graph_data_deleted_slot(const uint8 *page, uint32 page_size, uint16 slot_id, uint16 *generation, uint8 *itl_id)
+{
+    const graph_adj_data_page_header_t *header = graph_data_header((uint8 *)page, page_size);
+    const graph_adj_slot_t *slot;
+
+    if (header == NULL || generation == NULL || itl_id == NULL || slot_id >= header->slot_count) {
+        return OG_ERROR;
+    }
+    slot = graph_data_slot((uint8 *)page, page_size, slot_id);
+    if (slot == NULL || (slot->flags & GRAPH_OBJ_ST_ALLOCATED) == 0 || (slot->flags & GRAPH_OBJ_ST_DELETED) == 0) {
+        return OG_EAGAIN;
+    }
+    *generation = slot->generation;
+    *itl_id = slot->itl_id;
+    return OG_SUCCESS;
+}
+
+status_t graph_data_bind_itl(uint8 *page, uint32 page_size, graph_eid_t eid, uint8 itl_id)
+{
+    graph_adj_data_page_header_t *header = graph_data_header(page, page_size);
+    uint16 i;
+
+    if (header == NULL) {
+        return OG_ERROR;
+    }
+    for (i = 0; i < header->slot_count; i++) {
+        graph_adj_slot_t *slot = graph_data_slot(page, page_size, i);
+        graph_adj_entry_base_t item;
+        if (slot == NULL || (slot->flags & GRAPH_OBJ_ST_ALLOCATED) == 0 ||
+            (slot->flags & GRAPH_OBJ_ST_DELETED) == 0) {
+            continue;
+        }
+        memcpy(&item, page + slot->entry_offset, sizeof(item));
+        if (item.eid != eid) {
+            continue;
+        }
+        slot->itl_id = itl_id;
+        return OG_SUCCESS;
+    }
+    return OG_ERROR;
+}
+
+status_t graph_data_bind_slot_itl(uint8 *page, uint32 page_size, uint16 slot_id, uint8 itl_id)
+{
+    graph_adj_data_page_header_t *header = graph_data_header(page, page_size);
+    graph_adj_slot_t *slot;
+
+    if (header == NULL || slot_id >= header->slot_count) {
+        return OG_ERROR;
+    }
+    slot = graph_data_slot(page, page_size, slot_id);
+    if (slot == NULL) {
+        return OG_ERROR;
+    }
+    slot->itl_id = itl_id;
+    return OG_SUCCESS;
+}
+
+status_t graph_data_reclaim_slot(uint8 *page, uint32 page_size, uint16 slot_id, int retire)
+{
+    graph_adj_data_page_header_t *header = graph_data_header(page, page_size);
+    graph_adj_slot_t *slot;
+    uint16 saved[512];
+    uint16 n = 0;
+    uint16 i;
+    uint16 *order;
+
+    if (header == NULL || slot_id >= header->slot_count || header->ordered_count > 512) {
+        return OG_ERROR;
+    }
+    slot = graph_data_slot(page, page_size, slot_id);
+    if (slot == NULL || (slot->flags & GRAPH_OBJ_ST_ALLOCATED) == 0 || (slot->flags & GRAPH_OBJ_ST_DELETED) == 0) {
+        return OG_ERROR;
+    }
+    if (header->ordered_count != 0) {
+        order = graph_data_order(page, page_size, header);
+        if (order == NULL) {
+            return OG_ERROR;
+        }
+        for (i = 0; i < header->ordered_count; i++) {
+            if (order[i] != slot_id) {
+                saved[n++] = order[i];
+            }
+        }
+        if (n != header->ordered_count) {
+            header->ordered_count = n;
+            header->free_end = (uint16)(graph_excl_itl_limit(page_size, GRAPH_DATA_ITL_CAPACITY) -
+                header->slot_count * sizeof(graph_adj_slot_t) - header->ordered_count * 2u);
+            if (header->ordered_count != 0) {
+                order = graph_data_order(page, page_size, header);
+                if (order == NULL) {
+                    return OG_ERROR;
+                }
+                memcpy(order, saved, (uint32)n * sizeof(uint16));
+            }
+        }
+    }
+    if (retire || slot->generation == 0xFFFFu) {
+        slot->flags = (uint8)(GRAPH_OBJ_ST_ALLOCATED | GRAPH_OBJ_ST_DELETED);
+    } else {
+        slot->flags = 0;
+        slot->itl_id = GRAPH_ITL_DETACHED;
+    }
+    return graph_data_compact(page, page_size, 0, 0);
 }
 
 status_t graph_promote_image(const uint8 *packed, uint32 packed_size, graph_vid_t owner, uint8 direction,

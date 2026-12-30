@@ -236,6 +236,80 @@ int main(void)
                 return fail("split refill space");
             }
         }
+        {
+            uint8 reclaim_page[GRAPH_PAGE_SIZE_8K];
+            graph_page_identity_t reclaim_id;
+            graph_adj_data_page_header_t *reclaim_header;
+            graph_adj_hit_t reclaim_hits[4];
+            uint32 reclaim_n = 0;
+            uint8 payload[16];
+            uint16 bitmap = 1;
+            int32 key = 20;
+            uint16 slot_count;
+            uint16 generation = 0;
+
+            fill_identity(&reclaim_id, 7, GRAPH_SEG_ADJ_DATA);
+            if (graph_data_format_ex(reclaim_page, sizeof(reclaim_page), owner, GRAPH_ADJ_DIR_OUT, 7, 1, 1,
+                GRAPH_ENTRY_SIZE_32, GRAPH_ENTRY_FORMAT_32, 0x80, 1, &reclaim_id) != OG_SUCCESS) {
+                return fail("reclaim format");
+            }
+            memset(payload, 0, sizeof(payload));
+            memcpy(payload, &bitmap, sizeof(bitmap));
+            memcpy(payload + 2, &key, sizeof(key));
+            if (graph_data_append_exw(reclaim_page, sizeof(reclaim_page), 11, 1100, payload, 16, 1, 1, key, 1, 4) !=
+                OG_SUCCESS) {
+                return fail("reclaim append");
+            }
+            key = 10;
+            memcpy(payload + 2, &key, sizeof(key));
+            if (graph_data_append_exw(reclaim_page, sizeof(reclaim_page), 12, 1200, payload, 16, 1, 1, key, 1, 4) !=
+                OG_SUCCESS) {
+                return fail("reclaim append 2");
+            }
+            if (graph_data_delete_eid(reclaim_page, sizeof(reclaim_page), 1100, NULL) != OG_SUCCESS) {
+                return fail("reclaim delete");
+            }
+            reclaim_header = (graph_adj_data_page_header_t *)(reclaim_page + GRAPH_PAGE_HEAD_SIZE +
+                sizeof(graph_page_identity_t));
+            if (reclaim_header->ordered_count != 2 || reclaim_header->live_count != 1) {
+                return fail("delete kept order");
+            }
+            if (graph_data_scan(reclaim_page, sizeof(reclaim_page), owner, GRAPH_ADJ_DIR_OUT, 7, 1, reclaim_hits, 4,
+                &reclaim_n) != OG_SUCCESS || reclaim_n != 1) {
+                return fail("delete scan");
+            }
+            slot_count = reclaim_header->slot_count;
+            if (graph_data_reclaim_slot(reclaim_page, sizeof(reclaim_page), 0, 0) != OG_SUCCESS) {
+                return fail("reclaim slot");
+            }
+            if (reclaim_header->ordered_count != 1 || reclaim_header->slot_count != slot_count) {
+                return fail("reclaim order");
+            }
+            key = 30;
+            memcpy(payload + 2, &key, sizeof(key));
+            if (graph_data_append_exw(reclaim_page, sizeof(reclaim_page), 13, 1300, payload, 16, 1, 1, key, 1, 4) !=
+                OG_SUCCESS) {
+                return fail("reclaim reuse append");
+            }
+            if (reclaim_header->slot_count != slot_count ||
+                graph_data_slot_generation(reclaim_page, sizeof(reclaim_page), 0, &generation) != OG_SUCCESS ||
+                generation != 2) {
+                return fail("reclaim generation");
+            }
+            if (graph_data_scan(reclaim_page, sizeof(reclaim_page), owner, GRAPH_ADJ_DIR_OUT, 7, 1, reclaim_hits, 4,
+                &reclaim_n) != OG_SUCCESS || reclaim_n != 2) {
+                return fail("reclaim scan");
+            }
+            {
+                int32 first = 0;
+                int32 second = 0;
+                memcpy(&first, reclaim_hits[0].inline_bytes + 2, sizeof(first));
+                memcpy(&second, reclaim_hits[1].inline_bytes + 2, sizeof(second));
+                if (first != 30 || second != 10) {
+                    return fail("reclaim order");
+                }
+            }
+        }
     }
     printf("graph excl ok\n");
     return 0;

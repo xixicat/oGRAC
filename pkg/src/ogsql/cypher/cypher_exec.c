@@ -211,10 +211,20 @@ static status_t cypher_type_of(knl_session_t *session, cypher_query_t *query, ui
     return OG_SUCCESS;
 }
 
-static int cypher_labels_ok(const graph_vertex_view_t *view, const cypher_node_t *node)
+static int cypher_labels_ok(knl_session_t *session, cypher_query_t *query, const graph_vertex_view_t *view,
+    const cypher_node_t *node)
 {
     uint32 i;
     for (i = 0; i < node->label_count; i++) {
+        if ((view->label_set_id & 0x80000000u) != 0) {
+            graph_ref_t graph;
+            bool32 found = OG_FALSE;
+            if (graph_dc_find_graph(session, query->graph_name, OG_FALSE, &found, &graph) != OG_SUCCESS || !found ||
+                !graph_label_set_has(session, graph.graph_id, view->label_set_id, node->label_id[i])) {
+                return 0;
+            }
+            continue;
+        }
         if (node->label_ordinal[i] >= 31 || (view->label_set_id & (1u << node->label_ordinal[i])) == 0) {
             return 0;
         }
@@ -1369,7 +1379,7 @@ static status_t cypher_node_ok(knl_session_t *session, cypher_query_t *query, co
 
     *ok = OG_FALSE;
     OG_RETURN_IFERR(graph_get_vertex(session, query->graph_name, vid, query->query_scn, NULL, &view));
-    if (!view.visible || !cypher_labels_ok(&view, node)) {
+    if (!view.visible || !cypher_labels_ok(session, query, &view, node)) {
         return OG_SUCCESS;
     }
     for (i = 0; i < node->prop_count; i++) {
@@ -3213,10 +3223,86 @@ status_t cypher_execute_query(knl_handle_t handle, cypher_query_t *query)
             }
             memcpy(rows, next, sizeof(cypher_row_t) * produced);
             count = produced;
+        } else if (clause->kind == CYPHER_CLAUSE_DELETE) {
+            for (i = 0; i < count; i++) {
+                cypher_slot_t *slot = cypher_find_slot(&rows[i], clause->set_var);
+                graph_ddl_def_t def;
+                if (slot == NULL) {
+                    continue;
+                }
+                memset(&def, 0, sizeof(def));
+                snprintf(def.graph_name, sizeof(def.graph_name), "%s", query->graph_name);
+                snprintf(def.schema, sizeof(def.schema), "%s", query->schema);
+                if (slot->kind == 1 || slot->val.kind == CYPHER_VAL_NODE) {
+                    snprintf(def.src_key, sizeof(def.src_key), "%llu",
+                        (unsigned long long)(slot->vid ? slot->vid : slot->val.vid));
+                    if (graph_delete_vertex(session, &def, clause->detach) != OG_SUCCESS) {
+                        free(rows);
+                        free(next);
+                        return OG_ERROR;
+                    }
+                    continue;
+                }
+                if (slot->kind != 2 && slot->val.kind != CYPHER_VAL_REL) {
+                    continue;
+                }
+                def.vertex_op = GRAPH_VERTEX_OP_SET_EDGE;
+                snprintf(def.src_key, sizeof(def.src_key), "%llu",
+                    (unsigned long long)(slot->eid ? slot->eid : slot->val.eid));
+                if (graph_delete_edge(session, &def) != OG_SUCCESS) {
+                    free(rows);
+                    free(next);
+                    return OG_ERROR;
+                }
+            }
+        } else if (clause->kind == CYPHER_CLAUSE_REMOVE) {
+            for (i = 0; i < count; i++) {
+                cypher_slot_t *slot = cypher_find_slot(&rows[i], clause->set_var);
+                graph_ddl_def_t def;
+                if (slot == NULL || (slot->kind != 1 && slot->val.kind != CYPHER_VAL_NODE)) {
+                    continue;
+                }
+                memset(&def, 0, sizeof(def));
+                snprintf(def.graph_name, sizeof(def.graph_name), "%s", query->graph_name);
+                snprintf(def.schema, sizeof(def.schema), "%s", query->schema);
+                snprintf(def.object_name, sizeof(def.object_name), "%s", clause->set_prop);
+                snprintf(def.src_key, sizeof(def.src_key), "%llu",
+                    (unsigned long long)(slot->vid ? slot->vid : slot->val.vid));
+                if (graph_update_vertex_label(session, &def, 1) != OG_SUCCESS) {
+                    free(rows);
+                    free(next);
+                    return OG_ERROR;
+                }
+            }
         } else if (clause->kind == CYPHER_CLAUSE_SET) {
             for (i = 0; i < count; i++) {
                 cypher_slot_t *slot = cypher_find_slot(&rows[i], clause->set_var);
                 graph_ddl_def_t def;
+                if (slot != NULL && (slot->kind == 1 || slot->val.kind == CYPHER_VAL_NODE)) {
+                    memset(&def, 0, sizeof(def));
+                    snprintf(def.graph_name, sizeof(def.graph_name), "%s", query->graph_name);
+                    snprintf(def.schema, sizeof(def.schema), "%s", query->schema);
+                    snprintf(def.src_key, sizeof(def.src_key), "%llu",
+                        (unsigned long long)(slot->vid ? slot->vid : slot->val.vid));
+                    if (clause->set_label) {
+                        snprintf(def.object_name, sizeof(def.object_name), "%s", clause->set_prop);
+                        if (graph_update_vertex_label(session, &def, 0) != OG_SUCCESS) {
+                            free(rows);
+                            free(next);
+                            return OG_ERROR;
+                        }
+                    } else {
+                        def.prop_count = 1;
+                        snprintf(def.props[0].name, sizeof(def.props[0].name), "%s", clause->set_prop);
+                        snprintf(def.props[0].value, sizeof(def.props[0].value), "%s", clause->set_value);
+                        if (graph_update_vertex_prop(session, &def) != OG_SUCCESS) {
+                            free(rows);
+                            free(next);
+                            return OG_ERROR;
+                        }
+                    }
+                    continue;
+                }
                 if (slot == NULL || (slot->kind != 2 && slot->val.kind != CYPHER_VAL_REL)) {
                     continue;
                 }

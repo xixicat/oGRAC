@@ -41,6 +41,11 @@ extern "C" {
 #define GRAPH_VERTEX_OP_MATCH_EDGE 7u
 #define GRAPH_VERTEX_OP_QUERY 8u
 #define GRAPH_VERTEX_OP_SET_EDGE 9u
+#define GRAPH_VERTEX_OP_DELETE 10u
+#define GRAPH_VERTEX_OP_DETACH 11u
+#define GRAPH_VERTEX_OP_SET_LABEL 12u
+#define GRAPH_VERTEX_OP_REMOVE_LABEL 13u
+#define GRAPH_VERTEX_OP_SET_PROP 14u
 #define GRAPH_INDEX_KIND_IDMAP 1u
 #define GRAPH_INDEX_KIND_LABEL 2u
 
@@ -75,6 +80,10 @@ status_t graph_query_vertex_prop(knl_handle_t session, const char *schema, uint3
     const char *prop_name, uint64 query_scn, char *out, uint32 cap, bool32 *is_null);
 status_t graph_query_label_scan(knl_handle_t session, const char *schema, uint32 graph_id, uint32 label_id,
     uint64 query_scn, graph_vid_t *vids, uint32 cap, uint32 *count);
+status_t graph_delete_vertex(knl_handle_t session, graph_ddl_def_t *def, int detach);
+status_t graph_update_vertex_label(knl_handle_t session, graph_ddl_def_t *def, int remove);
+status_t graph_update_vertex_prop(knl_handle_t session, graph_ddl_def_t *def);
+int graph_label_set_has(knl_handle_t session, uint32 graph_id, uint32 label_set_id, uint32 label_id);
 
 #ifdef __cplusplus
 }

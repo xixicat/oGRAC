@@ -22,6 +22,9 @@ status_t graph_query_edge_prop(knl_handle_t session, const char *graph_name, con
 status_t graph_query_edge_ends(knl_handle_t session, const char *graph_name, uint32 virtual_partitions, uint64 eid,
     uint64 query_scn, graph_vid_t *src_vid, graph_vid_t *dst_vid, bool32 *found);
 status_t graph_update_edge_prop(knl_handle_t session, graph_ddl_def_t *def);
+status_t graph_delete_edge(knl_handle_t session, graph_ddl_def_t *def);
+status_t graph_adj_foreign_pending(knl_handle_t session, const char *graph_name, graph_vid_t vid, int *pending,
+    uint64 *xid);
 uint32 graph_edge_slot_read_count(void);
 void graph_edge_slot_read_reset(void);
 

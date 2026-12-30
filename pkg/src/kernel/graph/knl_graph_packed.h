@@ -38,6 +38,7 @@ status_t graph_packed_overwrite_payload(uint8 *page, uint32 page_size, graph_vid
     graph_eid_t eid, const uint8 *payload, uint16 payload_len);
 status_t graph_packed_remove(uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, graph_eid_t eid);
 status_t graph_packed_count(const uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, uint32 *count);
+int graph_packed_has_owner(const uint8 *page, uint32 page_size, graph_vid_t owner);
 status_t graph_packed_object(const uint8 *page, uint32 page_size, uint16 object_slot, uint16 *offset, uint16 *length,
     uint16 *generation);
 status_t graph_packed_read(const uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, uint32 index,

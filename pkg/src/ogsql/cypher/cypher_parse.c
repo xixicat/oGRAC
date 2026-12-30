@@ -1461,10 +1461,6 @@ status_t cypher_parse_query(const char *sql, uint32 len, cypher_query_t *query)
     if (cypher_try_word(&lex, "EXPLAIN")) {
         query->explain = 1;
     }
-    if (cypher_try_word(&lex, "REMOVE") || cypher_try_word(&lex, "DELETE")) {
-        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "cypher clause");
-        return OG_ERROR;
-    }
     while (lex.pos < lex.len) {
         cypher_clause_t *clause;
         cypher_skip(&lex);
@@ -1509,10 +1505,35 @@ status_t cypher_parse_query(const char *sql, uint32 len, cypher_query_t *query)
                     break;
                 }
             }
+        } else if (cypher_try_word(&lex, "DETACH")) {
+            clause->kind = CYPHER_CLAUSE_DELETE;
+            clause->detach = 1;
+            query->has_write = 1;
+            OG_RETURN_IFERR(cypher_expect_word(&lex, "DELETE"));
+            OG_RETURN_IFERR(cypher_ident(&lex, clause->set_var, sizeof(clause->set_var)));
+        } else if (cypher_try_word(&lex, "DELETE")) {
+            clause->kind = CYPHER_CLAUSE_DELETE;
+            query->has_write = 1;
+            OG_RETURN_IFERR(cypher_ident(&lex, clause->set_var, sizeof(clause->set_var)));
+        } else if (cypher_try_word(&lex, "REMOVE")) {
+            clause->kind = CYPHER_CLAUSE_REMOVE;
+            query->has_write = 1;
+            OG_RETURN_IFERR(cypher_ident(&lex, clause->set_var, sizeof(clause->set_var)));
+            if (!cypher_take(&lex, ':')) {
+                OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "REMOVE label expected");
+                return OG_ERROR;
+            }
+            OG_RETURN_IFERR(cypher_ident(&lex, clause->set_prop, sizeof(clause->set_prop)));
         } else if (cypher_try_word(&lex, "SET")) {
             clause->kind = CYPHER_CLAUSE_SET;
             query->has_write = 1;
             OG_RETURN_IFERR(cypher_ident(&lex, clause->set_var, sizeof(clause->set_var)));
+            if (cypher_take(&lex, ':')) {
+                clause->set_label = 1;
+                OG_RETURN_IFERR(cypher_ident(&lex, clause->set_prop, sizeof(clause->set_prop)));
+                query->clause_count++;
+                continue;
+            }
             if (!cypher_take(&lex, '.')) {
                 OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "SET property expected");
                 return OG_ERROR;

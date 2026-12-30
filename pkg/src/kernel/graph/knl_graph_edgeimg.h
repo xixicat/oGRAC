@@ -18,6 +18,7 @@ status_t graph_edge_format(uint8 *page, uint32 page_size, uint32 edge_type_id, u
     uint16 slot_size, const graph_page_identity_t *identity);
 status_t graph_edge_alloc(uint8 *page, uint32 page_size, uint16 *slot_id, uint8 itl_id, graph_vid_t src_vid,
     graph_vid_t dst_vid);
+status_t graph_edge_reclaim_slot(uint8 *page, uint32 page_size, uint16 slot_id, int retire);
 status_t graph_edge_apply_alloc(uint8 *page, uint32 page_size, uint16 slot_id, uint16 free_hint, uint16 used_slots,
     uint8 itl_id, uint8 itl_count, const uint8 *itl_bytes, uint16 itl_bytes_len, const uint8 *slot_image,
     uint16 slot_image_size);

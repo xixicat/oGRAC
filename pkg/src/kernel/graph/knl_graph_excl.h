@@ -61,6 +61,12 @@ status_t graph_data_rewrite_payload(uint8 *page, uint32 page_size, graph_eid_t e
 status_t graph_data_ordered_bounds(const uint8 *page, uint32 page_size, uint8 sort_width, int64 *newest, int64 *oldest,
     uint32 *live);
 status_t graph_data_delete_eid(uint8 *page, uint32 page_size, graph_eid_t eid, int *found);
+status_t graph_data_reclaim_slot(uint8 *page, uint32 page_size, uint16 slot_id, int retire);
+status_t graph_data_slot_generation(const uint8 *page, uint32 page_size, uint16 slot_id, uint16 *generation);
+status_t graph_data_deleted_slot(const uint8 *page, uint32 page_size, uint16 slot_id, uint16 *generation, uint8 *itl_id);
+status_t graph_data_bind_itl(uint8 *page, uint32 page_size, graph_eid_t eid, uint8 itl_id);
+status_t graph_data_bind_slot_itl(uint8 *page, uint32 page_size, uint16 slot_id, uint8 itl_id);
+uint16 graph_data_itl_limit(uint32 page_size);
 status_t graph_promote_image(const uint8 *packed, uint32 packed_size, graph_vid_t owner, uint8 direction,
     uint32 edge_type, uint16 schema_layout_id, graph_vid_t neighbor, graph_eid_t eid, uint8 *dir_page,
     uint32 dir_size, const graph_page_identity_t *dir_identity, uint8 *data_page, uint32 data_size,

@@ -402,8 +402,35 @@ status_t graph_packed_put_ex(uint8 *page, uint32 page_size, graph_vid_t owner, u
     }
     memcpy(saved, page, page_size);
     if (!graph_shared_owner_slot(page, page_size, owner, &slot_index)) {
+        uint16 reuse = 0xFFFF;
+        uint16 i;
         (void)graph_packed_new_image(owner, edge_type, schema_layout_id, neighbor, eid, entry_size, payload,
             payload_len, sort_key, sort_desc, image, &image_len);
+        for (i = 0; i < header->object_count; i++) {
+            graph_adj_object_slot_t *dead = graph_shared_slot(page, page_size, i);
+            if (dead != NULL && (dead->flags & GRAPH_OBJ_ST_DELETED) != 0 &&
+                (dead->flags & 0x04u) == 0 && dead->generation != 0xFFFF) {
+                reuse = i;
+                break;
+            }
+        }
+        if (reuse != 0xFFFF) {
+            graph_adj_object_slot_t *dead = graph_shared_slot(page, page_size, reuse);
+            uint16 generation = dead->generation;
+            if ((uint32)header->free_end - header->free_begin < image_len) {
+                memcpy(page, saved, page_size);
+                return OG_EAGAIN;
+            }
+            dead->object_offset = header->free_begin;
+            dead->object_length = image_len;
+            dead->generation = (uint16)(generation + 1u);
+            dead->flags = (uint8)((GRAPH_OBJ_KIND_OWNER_LISTS << 4) | GRAPH_OBJ_ST_ALLOCATED);
+            memcpy(page + header->free_begin, image, image_len);
+            header->free_begin = (uint16)(header->free_begin + image_len);
+            header->live_object_count++;
+            *object_slot = reuse;
+            return OG_SUCCESS;
+        }
         status = graph_packed_place(page, page_size, 0, 1, image, image_len);
         if (status != OG_SUCCESS) {
             memcpy(page, saved, page_size);
@@ -532,6 +559,12 @@ static const graph_packed_adj_list_header_t *graph_packed_find_list(const uint8 
         cursor = (uint16)(cursor + bytes);
     }
     return NULL;
+}
+
+int graph_packed_has_owner(const uint8 *page, uint32 page_size, graph_vid_t owner)
+{
+    uint16 slot_index = 0;
+    return graph_shared_owner_slot((uint8 *)page, page_size, owner, &slot_index);
 }
 
 status_t graph_packed_count(const uint8 *page, uint32 page_size, graph_vid_t owner, uint32 edge_type, uint32 *count)
