@@ -28,6 +28,7 @@
 #include "ogsql_proj.h"
 #include "srv_instance.h"
 #include "ogsql_scan.h"
+#include "knl_graph_dc.h"
 
 status_t sql_insert_try_ignore(sql_insert_t *insert_ctx)
 {
@@ -1313,6 +1314,9 @@ status_t sql_execute_insert_with_ctx(sql_stmt_t *stmt, sql_insert_t *insert_ctx)
     sql_cursor_t *cursor = OGSQL_ROOT_CURSOR(stmt);
     status_t status;
 
+    if (insert_ctx->table != NULL && insert_ctx->table->entry != NULL) {
+        OG_RETURN_IFERR(graph_reject_property_table_dml(KNL_SESSION(stmt), &insert_ctx->table->entry->dc));
+    }
     cursor->scn = OG_INVALID_ID64;
 
     OG_RETURN_IFERR(sql_execute_insert_triggers(stmt, insert_ctx->table, TRIG_BEFORE_STATEMENT, NULL, NULL));

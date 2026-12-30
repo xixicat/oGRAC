@@ -13,6 +13,8 @@ include_directories(
         "${CMAKE_CURRENT_SOURCE_DIR}/optimizer"
         "${CMAKE_CURRENT_SOURCE_DIR}/parser"
         "${CMAKE_CURRENT_SOURCE_DIR}/parser_ddl"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cypher"
+        "${OGRACDB_SRC}/kernel/graph"
         "${CMAKE_CURRENT_SOURCE_DIR}/plan"
         "${CMAKE_CURRENT_SOURCE_DIR}/pl"
         "${CMAKE_CURRENT_SOURCE_DIR}/pl/include"
@@ -296,6 +298,7 @@ aux_source_directory(./function SQL_FUNCTION_SRC)
 aux_source_directory(./optimizer SQL_OPTIMIZER_SRC)
 aux_source_directory(./parser SQL_PARSER_SRC)
 aux_source_directory(./parser_ddl SQL_DDL_PARSER_SRC)
+aux_source_directory(./cypher SQL_CYPHER_SRC)
 aux_source_directory(./verifier SQL_VERIFIER_SRC)
 aux_source_directory(./plan SQL_PLAN_SRC)
 aux_source_directory(./gdv SQL_GDV_SRC)
@@ -323,6 +326,7 @@ set(SQL_ALL_SRC
         ${SQL_OPTIMIZER_SRC}
         ${SQL_PARSER_SRC}
         ${SQL_DDL_PARSER_SRC}
+        ${SQL_CYPHER_SRC}
         ${SQL_VERIFIER_SRC}
         ${SQL_PLAN_SRC}
         ${SQL_GDV_SRC}

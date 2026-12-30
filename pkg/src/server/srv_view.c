@@ -2518,7 +2518,17 @@ const char rcy_page_names[][OG_MAX_NAME_LEN] = {
     "PCRB_NODE",
     "DF_MAP_HEAD",
     "DF_MAP_DATA",
+    "PUNCH_PAGE",
+    "GRAPH_SEG_HEAD",
+    "GRAPH_EXTENT_MAP",
+    "GRAPH_VERTEX",
+    "GRAPH_EDGE",
+    "GRAPH_ADJ_DIR",
+    "GRAPH_ADJ_DATA",
+    "GRAPH_FREE_DIR",
 };
+
+CM_STATIC_ASSERT(sizeof(rcy_page_names) / sizeof(rcy_page_names[0]) == PAGE_TYPE_COUNT);
 
 const char rcy_wait_names[][OG_MAX_NAME_LEN] = {
     "TXN_END_WAIT",

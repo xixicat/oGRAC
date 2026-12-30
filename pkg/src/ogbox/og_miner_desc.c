@@ -26,6 +26,8 @@
 #include "og_miner_desc.h"
 #include "pcr_btree.h"
 #include "dtc_database.h"
+#include "knl_graph_compat.h"
+#include "knl_graph_layout.h"
 
 static status_t miner_time2str(time_t time, char *str, uint16 size)
 {
@@ -910,6 +912,26 @@ static void miner_desc_page_by_type(char *buf, uint8 type, uint32 page_size)
         case PAGE_TYPE_PUNCH_PAGE:
             printf("This a punch page without information.\n");
             break;
+        case PAGE_TYPE_GRAPH_SEG_HEAD:
+        case PAGE_TYPE_GRAPH_EXTENT_MAP:
+        case PAGE_TYPE_GRAPH_VERTEX:
+        case PAGE_TYPE_GRAPH_EDGE:
+        case PAGE_TYPE_GRAPH_ADJ_DIR:
+        case PAGE_TYPE_GRAPH_ADJ_DATA:
+        case PAGE_TYPE_GRAPH_FREE_DIR: {
+            const graph_page_identity_t *identity =
+                (const graph_page_identity_t *)(buf + GRAPH_PAGE_HEAD_SIZE);
+            const uint8 *header = (const uint8 *)(buf + GRAPH_PAGE_HEAD_SIZE + GRAPH_IDENTITY_BYTES_V1);
+
+            printf("graph page type %u identity_version %u identity_bytes %u graph_id %u segment_id %u "
+                   "logical_page_no %u mapping_epoch %u page_generation %u format_version %u header_bytes %u\n",
+                type, identity->identity_version, identity->identity_bytes, identity->graph_id, identity->segment_id,
+                identity->logical_page_no, identity->mapping_epoch, identity->page_generation, header[0], header[1]);
+            if (graph_page_check(buf, page_size, type, NULL) != OG_SUCCESS) {
+                printf("graph page check failed\n");
+            }
+            break;
+        }
         default:
             printf("unsupported page type\n");
             break;

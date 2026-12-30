@@ -1,0 +1,65 @@
+{
+  "query": "interactive-complex-6",
+  "snapshot": "initial",
+  "columns": [
+    "t_name",
+    "postcount"
+  ],
+  "cases": [
+    {
+      "params": {
+        "personId": "4398046511333",
+        "tagName": "Carl_Gustaf_Emil_Mannerheim"
+      },
+      "rows": [
+        [
+          "Al_Pacino",
+          1
+        ],
+        [
+          "Batman",
+          1
+        ],
+        [
+          "Blue_Sky_Mining",
+          1
+        ],
+        [
+          "Chiang_Kai-shek",
+          1
+        ],
+        [
+          "Chuck_Berry",
+          1
+        ],
+        [
+          "Doris_Day",
+          1
+        ],
+        [
+          "Egypt",
+          1
+        ],
+        [
+          "Equatorial_Guinea",
+          1
+        ],
+        [
+          "Germany",
+          1
+        ],
+        [
+          "Guyana",
+          1
+        ]
+      ]
+    },
+    {
+      "params": {
+        "personId": "10995116277918",
+        "tagName": "Joseph_Smith"
+      },
+      "rows": []
+    }
+  ]
+}

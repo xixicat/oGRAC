@@ -36,6 +36,7 @@
 #include "srv_stat.h"
 #include "dtc_dmon.h"
 #include "cm_io_record.h"
+#include "knl_graph_vertex.h"
 
 static sql_stat_t g_stat_info_4_init = { 0 };
 static knl_stat_t g_knl_stat_info_4_init = { 0 };
@@ -883,6 +884,7 @@ void srv_deinit_session(session_t *session)
     }
 
     // notice: session status must be reset at last.
+    graph_bind_clear(session->knl_session.id);
     session->knl_session.ssn = 0;
     session->proto_type = PROTO_TYPE_UNKNOWN;
     session->is_auth = OG_FALSE;

@@ -28,6 +28,7 @@
 #include "ogsql_select.h"
 #include "ogsql_insert.h"
 #include "ogsql_proj.h"
+#include "knl_graph_dc.h"
 
 status_t sql_open_delete_cursor(sql_stmt_t *stmt, sql_cursor_t *cursor, sql_delete_t *ogx)
 {
@@ -356,6 +357,15 @@ static status_t sql_execute_delete_core(sql_stmt_t *stmt)
     del_ctx = (sql_delete_t *)stmt->context->entry;
     del_plan = &del_ctx->plan->delete_p;
     plan = del_plan->next->query.next;
+    if (del_plan->objects != NULL) {
+        uint32 graph_i;
+        for (graph_i = 0; graph_i < del_plan->objects->count; graph_i++) {
+            del_object_t *graph_object = (del_object_t *)cm_galist_get(del_plan->objects, graph_i);
+            if (graph_object->table != NULL && graph_object->table->entry != NULL) {
+                OG_RETURN_IFERR(graph_reject_property_table_dml(KNL_SESSION(stmt), &graph_object->table->entry->dc));
+            }
+        }
+    }
 
     knl_init_index_conflicts(KNL_SESSION(stmt), &conflicts);
     OG_RETURN_IFERR(sql_execute_del_stmt_trigs(stmt, del_plan, TRIG_BEFORE_STATEMENT));

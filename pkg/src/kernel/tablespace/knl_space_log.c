@@ -1333,6 +1333,7 @@ bool32 format_page_redo_type(uint8 type)
         case RD_LOB_PAGE_EXT_INIT:
         case RD_LOGIC_OPERATION:
         case RD_PUNCH_FORMAT_PAGE:
+        case RD_GRAPH_FORMAT_PAGE:
         case RD_LOGIC_REP_INSERT:
         case RD_LOGIC_REP_UPDATE:
         case RD_LOGIC_REP_DELETE:

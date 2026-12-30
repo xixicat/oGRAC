@@ -98,6 +98,7 @@ typedef enum en_dr_type {
     DR_TYPE_PROC = 23,
     DR_TYPE_GDV = 24,
     DR_TYPE_SHUTDOWN = 25,
+    DR_TYPE_GRAPH_MAP = 26,
 } dr_type_t;
 
 // persistent distributed resource id

@@ -37,6 +37,9 @@
 #include "ddl_column_parser.h"
 #include "pl_executor.h"
 #include "expl_executor.h"
+#include "cypher_exec.h"
+#include "knl_graph_ddl.h"
+#include "knl_graph_vertex.h"
 #include "ogsql_slowsql.h"
 #ifdef TIME_STATISTIC
 #include "cm_statistic.h"
@@ -202,6 +205,14 @@ void sql_release_context(sql_stmt_t *stmt)
     if (stmt->context == NULL) {
         CM_ASSERT(stmt->pl_context == NULL);
         return;
+    }
+
+    if (stmt->context->type == OGSQL_TYPE_GRAPH_VERTEX && stmt->context->entry != NULL) {
+        graph_ddl_def_t *graph_def = (graph_ddl_def_t *)stmt->context->entry;
+        if (graph_def->cypher_query != NULL) {
+            cypher_free_query((cypher_query_t *)graph_def->cypher_query);
+            graph_def->cypher_query = NULL;
+        }
     }
 
     sql_ctx = stmt->context;
@@ -1232,7 +1243,7 @@ static void sql_release_exec_resource(sql_stmt_t *stmt)
         sql_release_resource(stmt, OG_FALSE);
         sql_dec_active_stmts(stmt);
     }
-    if (IS_DDL(stmt) || IS_DCL(stmt)) {
+    if ((IS_DDL(stmt) || IS_DCL(stmt)) && stmt->eof) {
         sql_release_context(stmt);
     }
     stmt->fexec_info.first_exec_vars = NULL;
@@ -1303,7 +1314,43 @@ status_t sql_execute(sql_stmt_t *stmt)
     }
 
     /* do execute */
-    if (stmt->is_explain) {
+    if (stmt->is_explain && stmt->context != NULL && stmt->context->type == OGSQL_TYPE_GRAPH_VERTEX &&
+        stmt->context->entry != NULL &&
+        ((graph_ddl_def_t *)stmt->context->entry)->vertex_op == GRAPH_VERTEX_OP_QUERY) {
+        graph_ddl_def_t *graph_def = (graph_ddl_def_t *)stmt->context->entry;
+        cypher_query_t *query = (cypher_query_t *)graph_def->cypher_query;
+        char plan[1024];
+        text_t line;
+        bool32 full = OG_FALSE;
+        status = cypher_run_statement(stmt);
+        if (status == OG_SUCCESS) {
+            status = cypher_explain_text(query, plan, sizeof(plan));
+        }
+        if (status == OG_SUCCESS) {
+            status = my_sender(stmt)->send_exec_begin(stmt);
+        }
+        if (status == OG_SUCCESS) {
+            char *cursor = plan;
+            stmt->batch_rows = 0;
+            while (status == OG_SUCCESS && cursor != NULL && *cursor != '\0') {
+                char *nl = strchr(cursor, '\n');
+                line.str = cursor;
+                line.len = nl == NULL ? (uint32)strlen(cursor) : (uint32)(nl - cursor);
+                status = sql_send_row_begin(stmt, 1);
+                if (status == OG_SUCCESS) {
+                    status = sql_send_column_text(stmt, &line);
+                }
+                if (status == OG_SUCCESS) {
+                    status = sql_send_row_end(stmt, &full);
+                }
+                stmt->batch_rows++;
+                cursor = nl == NULL ? NULL : nl + 1;
+            }
+            stmt->total_rows = stmt->batch_rows;
+            stmt->eof = OG_TRUE;
+            my_sender(stmt)->send_exec_end(stmt);
+        }
+    } else if (stmt->is_explain) {
         status = sql_execute_expl_and_send(stmt);
     } else if (SQL_TYPE(stmt) < OGSQL_TYPE_DML_CEIL) {
         status = sql_execute_dml_and_send(stmt);
@@ -1318,7 +1365,23 @@ status_t sql_execute(sql_stmt_t *stmt)
         stmt->eof = OG_TRUE;
     } else if (SQL_TYPE(stmt) < OGSQL_TYPE_DDL_CEIL) {
         status = sql_execute_ddl(stmt);
-        stmt->eof = OG_TRUE;
+        if (status == OG_SUCCESS && stmt->context != NULL && stmt->context->type == OGSQL_TYPE_GRAPH_VERTEX &&
+            stmt->context->entry != NULL &&
+            ((graph_ddl_def_t *)stmt->context->entry)->vertex_op == GRAPH_VERTEX_OP_QUERY) {
+            cypher_query_t *query = (cypher_query_t *)((graph_ddl_def_t *)stmt->context->entry)->cypher_query;
+            status = my_sender(stmt)->send_exec_begin(stmt);
+            if (status == OG_SUCCESS) {
+                status = cypher_send_rows(stmt, query);
+            }
+            if (status == OG_SUCCESS) {
+                my_sender(stmt)->send_exec_end(stmt);
+            }
+            if (!stmt->eof) {
+                stmt->resource_inuse = OG_TRUE;
+            }
+        } else {
+            stmt->eof = OG_TRUE;
+        }
     }
 
     sql_end_ctx_stat(stmt);
@@ -3811,6 +3874,10 @@ status_t sql_send_parsed_stmt(sql_stmt_t *stmt)
     }
 
     prepare_ack->stmt_type = ACK_STMT_TYPE(stmt->lang_type, stmt->context->type);
+    if (stmt->context->type == OGSQL_TYPE_GRAPH_VERTEX && stmt->context->rs_columns != NULL &&
+        stmt->context->rs_columns->count > 0 && !stmt->is_explain) {
+        prepare_ack->stmt_type = ACK_STMT_TYPE(LANG_DML, stmt->context->type);
+    }
     prepare_ack->column_count = sql_get_ack_column_count(stmt);
 
     // Do not optimize the temporary variables column_count,

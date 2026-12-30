@@ -23,6 +23,9 @@
  * -------------------------------------------------------------------------
  */
 #include "dml_executor.h"
+#include "cypher_exec.h"
+#include "knl_graph_ddl.h"
+#include "knl_graph_vertex.h"
 #include "srv_instance.h"
 #include "cm_file.h"
 #include "ogsql_aggr.h"
@@ -1137,6 +1140,21 @@ status_t sql_execute_fetch(sql_stmt_t *ogsql_stmt)
     if (ogsql_stmt->status < STMT_STATUS_EXECUTED) {
         OG_THROW_ERROR(ERR_REQUEST_OUT_OF_SQUENCE, "executed.");
         return OG_ERROR;
+    }
+
+    if (ogsql_stmt->context != NULL && ogsql_stmt->context->type == OGSQL_TYPE_GRAPH_VERTEX &&
+        ogsql_stmt->context->entry != NULL &&
+        ((graph_ddl_def_t *)ogsql_stmt->context->entry)->vertex_op == GRAPH_VERTEX_OP_QUERY) {
+        cypher_query_t *query = (cypher_query_t *)((graph_ddl_def_t *)ogsql_stmt->context->entry)->cypher_query;
+        OG_RETURN_IFERR(my_sender(ogsql_stmt)->send_fetch_begin(ogsql_stmt));
+        if (!ogsql_stmt->eof && query != NULL) {
+            OG_RETURN_IFERR(cypher_send_rows(ogsql_stmt, query));
+        }
+        my_sender(ogsql_stmt)->send_fetch_end(ogsql_stmt);
+        if (ogsql_stmt->eof) {
+            sql_release_context(ogsql_stmt);
+        }
+        return OG_SUCCESS;
     }
 
     if (ogsql_stmt->eof) {
