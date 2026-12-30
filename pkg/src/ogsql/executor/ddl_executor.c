@@ -1130,6 +1130,9 @@ status_t sql_execute_ddl(sql_stmt_t *ogsql_stmt)
         case OGSQL_TYPE_DROP_EDGE_TYPE:
             status = sql_execute_graph_ddl(ogsql_stmt, knl_drop_edge_type);
             break;
+        case OGSQL_TYPE_ALTER_EDGE_TYPE:
+            status = sql_execute_graph_ddl(ogsql_stmt, knl_alter_edge_type);
+            break;
         case OGSQL_TYPE_USE_GRAPH:
             status = sql_execute_use_graph(ogsql_stmt);
             break;

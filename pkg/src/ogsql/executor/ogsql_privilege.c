@@ -1932,6 +1932,7 @@ static priv_tab_def g_priv_tab_def[] = {
     [OGSQL_TYPE_DROP_VERTEX_TYPE] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
     [OGSQL_TYPE_DROP_GRAPH_LABEL] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
     [OGSQL_TYPE_DROP_EDGE_TYPE] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
+    [OGSQL_TYPE_ALTER_EDGE_TYPE] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
     [OGSQL_TYPE_USE_GRAPH] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
     [OGSQL_TYPE_GRAPH_WRITE] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },
     [OGSQL_TYPE_GRAPH_READ] = { CREATE_TABLE, CREATE_ANY_TABLE, sql_check_sys_priv },

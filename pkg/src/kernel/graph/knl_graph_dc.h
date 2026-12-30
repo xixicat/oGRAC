@@ -74,6 +74,11 @@ typedef struct st_graph_edge_type_ref {
     uint32 schema_layout_id;
     uint32 property_table_id;
     uint32 status;
+    uint32 promote_at_degree;
+    uint32 shard_policy;
+    uint32 min_shards;
+    uint32 max_shards;
+    uint32 target_edges_per_shard;
     char name[128];
 } graph_edge_type_ref_t;
 

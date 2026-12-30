@@ -41,6 +41,7 @@
 #include "ddl_defs.h"
 #include "xact_defs.h"
 #include "dtc_dls.h"
+#include <string.h>
 
 static void graph_lock_catalog(knl_session_t *session)
 {
@@ -54,6 +55,10 @@ static void graph_unlock_catalog(knl_session_t *session)
 
 static status_t graph_reject_clauses(graph_ddl_def_t *def)
 {
+    if ((def->clause_flags & GRAPH_DDL_SUPER_NODE_POLICY) != 0 && def->shard_policy_set == 0) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "SUPER NODE POLICY");
+        return OG_ERROR;
+    }
     if (graph_ddl_reject_unsupported(def->clause_flags) == OG_SUCCESS) {
         return OG_SUCCESS;
     }
@@ -1427,6 +1432,102 @@ status_t knl_drop_edge_type(knl_handle_t handle, graph_ddl_def_t *def)
         return OG_ERROR;
     }
     graph_dc_close(session);
+    return OG_SUCCESS;
+}
+
+status_t knl_alter_edge_type(knl_handle_t handle, graph_ddl_def_t *def)
+{
+    knl_session_t *session = (knl_session_t *)handle;
+    graph_ref_t graph;
+    graph_edge_type_ref_t edges[GRAPH_EDGE_TYPE_CAP];
+    uint32 edge_count = 0;
+    knl_cursor_t *cursor = NULL;
+    row_assist_t ra;
+    uint32 columns[5] = {
+        SYS_GRAPH_EDGE_TYPE_COL_PROMOTE_AT_DEGREE,
+        SYS_GRAPH_EDGE_TYPE_COL_SHARD_POLICY,
+        SYS_GRAPH_EDGE_TYPE_COL_MIN_SHARDS,
+        SYS_GRAPH_EDGE_TYPE_COL_MAX_SHARDS,
+        SYS_GRAPH_EDGE_TYPE_COL_TARGET_EDGES_PER_SHARD
+    };
+    uint32 values[5];
+    uint32 i;
+    uint32 updated = 0;
+
+    if (def->shard_policy_set == 0 || def->shard_policy != 0) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "SUPER NODE POLICY");
+        return OG_ERROR;
+    }
+    if (def->promote_at_degree == 0 || def->min_shards < 2 || def->max_shards < def->min_shards ||
+        def->target_edges_per_shard == 0) {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "SUPER NODE POLICY");
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(graph_dc_open(session));
+    OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_dc_find_edge_types(session, graph.graph_id, def->object_name, OG_FALSE, edges,
+        GRAPH_EDGE_TYPE_CAP, &edge_count));
+    if (edge_count == 0) {
+        graph_dc_close(session);
+        OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "edge type", def->object_name);
+        return OG_ERROR;
+    }
+    values[0] = def->promote_at_degree;
+    values[1] = def->shard_policy;
+    values[2] = def->min_shards;
+    values[3] = def->max_shards;
+    values[4] = def->target_edges_per_shard;
+    graph_lock_catalog(session);
+    CM_SAVE_STACK(session->stack);
+    cursor = knl_push_cursor(session);
+    knl_open_sys_cursor(session, cursor, CURSOR_ACTION_UPDATE, SYS_GRAPH_EDGE_TYPE_ID, OG_INVALID_ID32);
+    for (;;) {
+        if (knl_fetch(session, cursor) != OG_SUCCESS) {
+            CM_RESTORE_STACK(session->stack);
+            graph_unlock_catalog(session);
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+        if (cursor->eof) {
+            break;
+        }
+        if (*(uint32 *)CURSOR_COLUMN_DATA(cursor, SYS_GRAPH_EDGE_TYPE_COL_GRAPH_ID) != graph.graph_id) {
+            continue;
+        }
+        if (*(uint32 *)CURSOR_COLUMN_DATA(cursor, SYS_GRAPH_EDGE_TYPE_COL_STATUS) == GRAPH_OBJ_DROPPED) {
+            continue;
+        }
+        {
+            text_t text;
+            text.str = CURSOR_COLUMN_DATA(cursor, SYS_GRAPH_EDGE_TYPE_COL_NAME);
+            text.len = CURSOR_COLUMN_SIZE(cursor, SYS_GRAPH_EDGE_TYPE_COL_NAME);
+            if (text.len != strlen(def->object_name) ||
+                memcmp(text.str, def->object_name, text.len) != 0) {
+                continue;
+            }
+        }
+        row_init(&ra, cursor->update_info.data, OG_MAX_ROW_SIZE, 5);
+        cursor->update_info.count = 5;
+        for (i = 0; i < 5; i++) {
+            cursor->update_info.columns[i] = (uint16)columns[i];
+            (void)row_put_uint32(&ra, values[i]);
+        }
+        cm_decode_row(cursor->update_info.data, cursor->update_info.offsets, cursor->update_info.lens, NULL);
+        if (knl_internal_update(session, cursor) != OG_SUCCESS) {
+            CM_RESTORE_STACK(session->stack);
+            graph_unlock_catalog(session);
+            graph_dc_close(session);
+            return OG_ERROR;
+        }
+        updated++;
+    }
+    CM_RESTORE_STACK(session->stack);
+    graph_unlock_catalog(session);
+    graph_dc_close(session);
+    if (updated == 0) {
+        OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "edge type", def->object_name);
+        return OG_ERROR;
+    }
     return OG_SUCCESS;
 }
 

@@ -114,6 +114,12 @@ typedef struct st_graph_ddl_def {
     char filter_op[8];
     char filter_value[GRAPH_PROP_VALUE_LEN];
     uint8 filter_set;
+    uint32 promote_at_degree;
+    uint8 shard_policy;
+    uint16 min_shards;
+    uint16 max_shards;
+    uint32 target_edges_per_shard;
+    uint8 shard_policy_set;
 } graph_ddl_def_t;
 
 status_t knl_create_graph(knl_handle_t session, graph_ddl_def_t *def);
@@ -124,6 +130,7 @@ status_t knl_drop_graph(knl_handle_t session, graph_ddl_def_t *def);
 status_t knl_drop_vertex_type(knl_handle_t session, graph_ddl_def_t *def);
 status_t knl_drop_label(knl_handle_t session, graph_ddl_def_t *def);
 status_t knl_drop_edge_type(knl_handle_t session, graph_ddl_def_t *def);
+status_t knl_alter_edge_type(knl_handle_t session, graph_ddl_def_t *def);
 status_t knl_use_graph(knl_handle_t session, graph_ddl_def_t *def, uint32 *graph_id);
 status_t knl_graph_write_extent(knl_handle_t session, graph_ddl_def_t *def);
 status_t knl_graph_read_page(knl_handle_t session, graph_ddl_def_t *def);

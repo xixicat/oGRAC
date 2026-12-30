@@ -81,8 +81,6 @@ status_t graph_alloc_common_ordinal(uint8 used_count, bool32 wants_common, uint8
 
 status_t graph_ddl_reject_unsupported(uint32 clause_flags)
 {
-    if ((clause_flags & GRAPH_DDL_SUPER_NODE_POLICY) != 0) {
-        return OG_ERROR;
-    }
+    (void)clause_flags;
     return OG_SUCCESS;
 }

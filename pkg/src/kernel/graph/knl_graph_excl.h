@@ -28,6 +28,14 @@ status_t graph_data_format_ex(uint8 *page, uint32 page_size, graph_vid_t owner, 
     uint16 schema_layout_id, uint32 directory_version, uint16 entry_size, uint8 entry_format, uint8 sort_key,
     uint8 sort_desc, const graph_page_identity_t *identity);
 status_t graph_excl_put_dir(uint8 *page, uint32 page_size, const graph_adj_dir_entry_t *entry, uint16 *slot_index);
+status_t graph_excl_put_object(uint8 *page, uint32 page_size, uint8 kind, const uint8 *bytes, uint16 length,
+    uint16 *slot_index);
+status_t graph_excl_read_object(const uint8 *page, uint32 page_size, uint16 slot_index, uint8 kind, uint8 *bytes,
+    uint16 length);
+status_t graph_excl_write_dir(uint8 *page, uint32 page_size, uint16 slot_index, const graph_adj_dir_entry_t *entry);
+status_t graph_data_set_shard(uint8 *page, uint32 page_size, uint16 shard_id, uint16 shard_count);
+status_t graph_data_mark_copied(uint8 *page, uint32 page_size, graph_eid_t eid, int *found);
+int graph_data_eid_copied(const uint8 *page, uint32 page_size, graph_eid_t eid);
 status_t graph_excl_put_list(uint8 *page, uint32 page_size, uint32 edge_type, uint16 schema_layout_id,
     const graph_adj_entry_base_t *entries, uint32 count, uint16 *slot_index);
 status_t graph_excl_put_list_ex(uint8 *page, uint32 page_size, uint32 edge_type, uint16 schema_layout_id,

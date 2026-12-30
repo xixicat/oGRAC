@@ -107,7 +107,8 @@ int graph_excl_kind_ok(uint8 kind, int shared_page)
     if (shared_page) {
         return kind == GRAPH_OBJ_KIND_OWNER_LISTS;
     }
-    return kind == GRAPH_OBJ_KIND_DIR_ENTRY || kind == GRAPH_OBJ_KIND_TYPE_LIST;
+    return kind == GRAPH_OBJ_KIND_DIR_ENTRY || kind == GRAPH_OBJ_KIND_TYPE_LIST ||
+        kind == GRAPH_OBJ_KIND_SHARD_ARRAY || kind == GRAPH_OBJ_KIND_MIGRATION;
 }
 
 int graph_excl_locator_ok(uint8 kind, uint16 shard_count, uint16 object_slot)
@@ -519,7 +520,7 @@ status_t graph_data_append_exw(uint8 *page, uint32 page_size, graph_vid_t neighb
     uint16 saved_order[512];
     uint16 saved_n = 0;
 
-    if (header == NULL || !graph_entry_size_ok(header->entry_size) || header->shard_count != 1) {
+    if (header == NULL || !graph_entry_size_ok(header->entry_size) || header->shard_count == 0) {
         return OG_ERROR;
     }
     sorted = (uint8)(ordered || header->ordered_count != 0);
@@ -753,6 +754,8 @@ status_t graph_data_split_ex(uint8 *page, uint32 page_size, uint8 *fresh, uint32
     }
     next = graph_data_header(fresh, fresh_size);
     next->next_page = header->next_page;
+    next->shard_id = header->shard_id;
+    next->shard_count = header->shard_count;
     if (header->ordered_count != 0) {
         uint16 *order = graph_data_order(page, page_size, header);
         live_n = 0;
@@ -785,6 +788,28 @@ status_t graph_data_split_ex(uint8 *page, uint32 page_size, uint8 *fresh, uint32
         if (graph_data_append_exw(fresh, fresh_size, item.neighbor_vid, item.eid, payload, payload_len,
             header->ordered_count != 0, sort_desc, key, GRAPH_INLINE_STATE_VALID, sort_width) != OG_SUCCESS) {
             return OG_ERROR;
+        }
+        if ((slot->flags & 0x08u) != 0) {
+            uint16 moved_n = 0;
+            uint16 s;
+            graph_adj_data_page_header_t *fresh_header = graph_data_header(fresh, fresh_size);
+            for (s = 0; fresh_header != NULL && s < fresh_header->slot_count; s++) {
+                graph_adj_slot_t *fresh_slot = graph_data_slot(fresh, fresh_size, s);
+                graph_adj_entry_base_t fresh_item;
+                if (fresh_slot == NULL || (fresh_slot->flags & GRAPH_OBJ_ST_ALLOCATED) == 0 ||
+                    (fresh_slot->flags & GRAPH_OBJ_ST_DELETED) != 0) {
+                    continue;
+                }
+                memcpy(&fresh_item, fresh + fresh_slot->entry_offset, sizeof(fresh_item));
+                if (fresh_item.eid == item.eid) {
+                    fresh_slot->flags = (uint8)(fresh_slot->flags | 0x08u);
+                    moved_n = 1;
+                    break;
+                }
+            }
+            if (moved_n == 0) {
+                return OG_ERROR;
+            }
         }
         slot->flags = (uint8)(slot->flags | GRAPH_OBJ_ST_DELETED);
         header->live_count--;
@@ -852,7 +877,7 @@ status_t graph_data_scan(const uint8 *page, uint32 page_size, graph_vid_t owner,
     header = (const graph_adj_data_page_header_t *)(page + GRAPH_PAGE_HEAD_SIZE + sizeof(graph_page_identity_t));
     if (header->owner_vid != owner || header->direction != direction || header->edge_type_id != edge_type ||
         header->directory_version != directory_version || !graph_entry_size_ok(header->entry_size) ||
-        header->shard_count != 1) {
+        header->shard_count == 0) {
         return OG_ERROR;
     }
     if (header->ordered_count != 0) {
@@ -1429,4 +1454,109 @@ status_t graph_promote_image_ex(const uint8 *packed, uint32 packed_size, graph_v
     root->root.object_slot = 0;
     root->root.generation = 1;
     return OG_SUCCESS;
+}
+
+status_t graph_excl_put_object(uint8 *page, uint32 page_size, uint8 kind, const uint8 *bytes, uint16 length,
+    uint16 *slot_index)
+{
+    if (!graph_excl_kind_ok(kind, 0)) {
+        return OG_ERROR;
+    }
+    return graph_excl_place(page, page_size, kind, bytes, length, slot_index);
+}
+
+status_t graph_excl_read_object(const uint8 *page, uint32 page_size, uint16 slot_index, uint8 kind, uint8 *bytes,
+    uint16 length)
+{
+    const graph_adj_dir_page_header_t *header = graph_excl_header_c(page, page_size);
+    const graph_adj_object_slot_t *slot = NULL;
+
+    if (header == NULL || bytes == NULL || slot_index >= header->object_count) {
+        return OG_ERROR;
+    }
+    slot = graph_excl_slot((uint8 *)page, page_size, slot_index);
+    if (slot == NULL || (slot->flags & GRAPH_OBJ_ST_DELETED) != 0 || (uint8)(slot->flags >> 4) != kind ||
+        slot->object_length < length || (uint32)slot->object_offset + length > page_size) {
+        return OG_ERROR;
+    }
+    memcpy(bytes, page + slot->object_offset, length);
+    return OG_SUCCESS;
+}
+
+status_t graph_excl_write_dir(uint8 *page, uint32 page_size, uint16 slot_index, const graph_adj_dir_entry_t *entry)
+{
+    graph_adj_dir_page_header_t *header = graph_excl_header(page, page_size);
+    graph_adj_object_slot_t *slot = NULL;
+
+    if (header == NULL || entry == NULL || slot_index >= header->object_count) {
+        return OG_ERROR;
+    }
+    slot = graph_excl_slot(page, page_size, slot_index);
+    if (slot == NULL || (slot->flags & GRAPH_OBJ_ST_DELETED) != 0 ||
+        (uint8)(slot->flags >> 4) != GRAPH_OBJ_KIND_DIR_ENTRY || slot->object_length != sizeof(*entry)) {
+        return OG_ERROR;
+    }
+    memcpy(page + slot->object_offset, entry, sizeof(*entry));
+    return OG_SUCCESS;
+}
+
+status_t graph_data_set_shard(uint8 *page, uint32 page_size, uint16 shard_id, uint16 shard_count)
+{
+    graph_adj_data_page_header_t *header = graph_data_header(page, page_size);
+
+    if (header == NULL || shard_count < 2 || shard_id >= shard_count) {
+        return OG_ERROR;
+    }
+    header->shard_id = shard_id;
+    header->shard_count = shard_count;
+    return OG_SUCCESS;
+}
+
+status_t graph_data_mark_copied(uint8 *page, uint32 page_size, graph_eid_t eid, int *found)
+{
+    graph_adj_data_page_header_t *header = graph_data_header(page, page_size);
+    uint16 i;
+
+    if (header == NULL || found == NULL) {
+        return OG_ERROR;
+    }
+    *found = 0;
+    for (i = 0; i < header->slot_count; i++) {
+        graph_adj_slot_t *slot = graph_data_slot(page, page_size, i);
+        graph_adj_entry_base_t item;
+        if (slot == NULL || (slot->flags & GRAPH_OBJ_ST_ALLOCATED) == 0 ||
+            (slot->flags & GRAPH_OBJ_ST_DELETED) != 0 || slot->entry_length < sizeof(item)) {
+            continue;
+        }
+        memcpy(&item, page + slot->entry_offset, sizeof(item));
+        if (item.eid == eid) {
+            slot->flags = (uint8)(slot->flags | 0x08u);
+            *found = 1;
+            return OG_SUCCESS;
+        }
+    }
+    return OG_SUCCESS;
+}
+
+int graph_data_eid_copied(const uint8 *page, uint32 page_size, graph_eid_t eid)
+{
+    const graph_adj_data_page_header_t *header = graph_data_header((uint8 *)page, page_size);
+    uint16 i;
+
+    if (header == NULL) {
+        return 0;
+    }
+    for (i = 0; i < header->slot_count; i++) {
+        const graph_adj_slot_t *slot = graph_data_slot((uint8 *)page, page_size, i);
+        graph_adj_entry_base_t item;
+        if (slot == NULL || (slot->flags & GRAPH_OBJ_ST_ALLOCATED) == 0 ||
+            (slot->flags & GRAPH_OBJ_ST_DELETED) != 0 || slot->entry_length < sizeof(item)) {
+            continue;
+        }
+        memcpy(&item, page + slot->entry_offset, sizeof(item));
+        if (item.eid == eid) {
+            return (slot->flags & 0x08u) != 0;
+        }
+    }
+    return 0;
 }

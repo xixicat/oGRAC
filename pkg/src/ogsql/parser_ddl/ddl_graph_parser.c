@@ -1640,9 +1640,135 @@ status_t sql_parse_use_graph(sql_stmt_t *stmt)
     return OG_SUCCESS;
 }
 
+static status_t graph_fetch_uint(lex_t *lex, uint32 *value)
+{
+    word_t word;
+    char buf[16];
+
+    OG_RETURN_IFERR(lex_expected_fetch(lex, &word));
+    if (word.type != WORD_TYPE_NUMBER || word.text.len == 0 || word.text.len >= sizeof(buf)) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "number expected");
+        return OG_ERROR;
+    }
+    if (memcpy_s(buf, sizeof(buf), word.text.str, word.text.len) != EOK) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "number expected");
+        return OG_ERROR;
+    }
+    buf[word.text.len] = '\0';
+    return cm_str2uint32(buf, value);
+}
+
 status_t sql_parse_alter_edge_type(sql_stmt_t *stmt)
 {
-    (void)stmt;
-    OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "SUPER NODE POLICY");
-    return OG_ERROR;
+    graph_ddl_def_t *def = NULL;
+    lex_t *lex = stmt->session->lex;
+    word_t bracket;
+    bool32 found = OG_FALSE;
+    text_t body;
+    int saw_hash = 0;
+    int saw_range = 0;
+
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "TYPE"));
+    OG_RETURN_IFERR(graph_alloc_def(stmt, &def));
+    OG_RETURN_IFERR(graph_fetch_name(lex, def->object_name, GRAPH_NAME_LEN));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "IN"));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "GRAPH"));
+    OG_RETURN_IFERR(graph_fetch_name(lex, def->graph_name, GRAPH_NAME_LEN));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "SET"));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "SUPER"));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "NODE"));
+    OG_RETURN_IFERR(lex_expected_fetch_word(lex, "POLICY"));
+    OG_RETURN_IFERR(lex_try_fetch_bracket(lex, &bracket, &found));
+    if (!found || bracket.text.len == 0) {
+        OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "SUPER NODE POLICY expected");
+        return OG_ERROR;
+    }
+    def->clause_flags |= GRAPH_DDL_SUPER_NODE_POLICY;
+    def->promote_at_degree = 100000;
+    def->min_shards = 16;
+    def->max_shards = 256;
+    def->target_edges_per_shard = 65536;
+    body = bracket.text.value;
+    OG_RETURN_IFERR(lex_push(lex, &bracket.text));
+    for (;;) {
+        word_t word;
+        if (lex_fetch(lex, &word) != OG_SUCCESS) {
+            lex_pop(lex);
+            return OG_ERROR;
+        }
+        if (word.type == WORD_TYPE_EOF) {
+            break;
+        }
+        if (word.type == WORD_TYPE_SPEC_CHAR) {
+            continue;
+        }
+        if (cm_text_str_equal_ins(&word.text.value, "PROMOTE_AT_DEGREE")) {
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "="));
+            OG_RETURN_IFERR(graph_fetch_uint(lex, &def->promote_at_degree));
+            continue;
+        }
+        if (cm_text_str_equal_ins(&word.text.value, "MIN_SHARDS")) {
+            uint32 n = 0;
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "="));
+            OG_RETURN_IFERR(graph_fetch_uint(lex, &n));
+            def->min_shards = (uint16)n;
+            continue;
+        }
+        if (cm_text_str_equal_ins(&word.text.value, "MAX_SHARDS")) {
+            uint32 n = 0;
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "="));
+            OG_RETURN_IFERR(graph_fetch_uint(lex, &n));
+            def->max_shards = (uint16)n;
+            continue;
+        }
+        if (cm_text_str_equal_ins(&word.text.value, "TARGET_EDGES_PER_SHARD")) {
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "="));
+            OG_RETURN_IFERR(graph_fetch_uint(lex, &def->target_edges_per_shard));
+            continue;
+        }
+        if (cm_text_str_equal_ins(&word.text.value, "SHARDS")) {
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "="));
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "AUTO"));
+            continue;
+        }
+        if (cm_text_str_equal_ins(&word.text.value, "SHARD")) {
+            OG_RETURN_IFERR(lex_expected_fetch_word(lex, "BY"));
+            OG_RETURN_IFERR(lex_expected_fetch(lex, &word));
+            if (cm_text_str_equal_ins(&word.text.value, "RANGE")) {
+                saw_range = 1;
+                break;
+            }
+            if (!cm_text_str_equal_ins(&word.text.value, "HASH")) {
+                saw_range = 1;
+                break;
+            }
+            {
+                word_t hash_arg;
+                OG_RETURN_IFERR(lex_try_fetch_bracket(lex, &hash_arg, &found));
+                if (!found) {
+                    lex_pop(lex);
+                    OG_THROW_ERROR(ERR_SQL_SYNTAX_ERROR, "HASH(neighbor_vid) expected");
+                    return OG_ERROR;
+                }
+                if (hash_arg.text.len == strlen("neighbor_vid") &&
+                    strncasecmp(hash_arg.text.str, "neighbor_vid", hash_arg.text.len) == 0) {
+                    saw_hash = 1;
+                } else {
+                    saw_range = 1;
+                    break;
+                }
+            }
+            continue;
+        }
+    }
+    lex_pop(lex);
+    if (saw_range || !saw_hash) {
+        OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT, "SUPER NODE POLICY");
+        return OG_ERROR;
+    }
+    def->shard_policy = 0;
+    def->shard_policy_set = 1;
+    stmt->context->entry = def;
+    stmt->context->type = OGSQL_TYPE_ALTER_EDGE_TYPE;
+    return OG_SUCCESS;
 }

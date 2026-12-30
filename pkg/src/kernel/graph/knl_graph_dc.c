@@ -353,6 +353,11 @@ static status_t graph_find_edge_row(knl_cursor_t *cursor, void *ctx, bool32 *don
     ref->schema_layout_id = graph_col_uint32(cursor, SYS_GRAPH_EDGE_TYPE_COL_CURRENT_SCHEMA_LAYOUT_ID);
     ref->property_table_id = graph_col_uint32(cursor, SYS_GRAPH_EDGE_TYPE_COL_PROPERTY_TABLE_ID);
     ref->status = status;
+    ref->promote_at_degree = graph_col_uint32(cursor, SYS_GRAPH_EDGE_TYPE_COL_PROMOTE_AT_DEGREE);
+    ref->shard_policy = graph_col_uint32(cursor, SYS_GRAPH_EDGE_TYPE_COL_SHARD_POLICY);
+    ref->min_shards = graph_col_uint32(cursor, SYS_GRAPH_EDGE_TYPE_COL_MIN_SHARDS);
+    ref->max_shards = graph_col_uint32(cursor, SYS_GRAPH_EDGE_TYPE_COL_MAX_SHARDS);
+    ref->target_edges_per_shard = graph_col_uint32(cursor, SYS_GRAPH_EDGE_TYPE_COL_TARGET_EDGES_PER_SHARD);
     text.str = CURSOR_COLUMN_DATA(cursor, SYS_GRAPH_EDGE_TYPE_COL_NAME);
     text.len = CURSOR_COLUMN_SIZE(cursor, SYS_GRAPH_EDGE_TYPE_COL_NAME);
     err = memset_s(ref->name, sizeof(ref->name), 0, sizeof(ref->name));
