@@ -23,6 +23,8 @@
  * -------------------------------------------------------------------------
  */
 #include "knl_graph_extent.h"
+#include "knl_graph_compat.h"
+#include "knl_graph_layout.h"
 
 #include <string.h>
 
@@ -502,7 +504,9 @@ static status_t build_root(graph_extent_image_t *image, uint32 extent_no, const 
 
 status_t graph_extent_image_init(graph_extent_image_t *image, uint32 graph_id, uint32 segment_id, uint8 segment_kind)
 {
-    if (image == NULL || segment_kind < GRAPH_SEG_VERTEX || segment_kind > GRAPH_SEG_ADJ_DATA) {
+    if (image == NULL || segment_kind < GRAPH_SEG_VERTEX || segment_kind > GRAPH_SEG_ADJ_DATA ||
+        graph_compat_format_writable(GRAPH_PAGE_TYPE_SEG_HEAD, GRAPH_FORMAT_VERSION_V1) != OG_TRUE ||
+        graph_compat_format_writable(GRAPH_PAGE_TYPE_EXTENT_MAP, GRAPH_FORMAT_VERSION_V1) != OG_TRUE) {
         return OG_ERROR;
     }
     (void)memset(image, 0, sizeof(*image));
@@ -639,6 +643,9 @@ status_t graph_segment_open(graph_segment_catalog_t *row, graph_segment_head_t *
     }
     if (row->used) {
         return OG_SUCCESS;
+    }
+    if (graph_compat_format_writable(GRAPH_PAGE_TYPE_SEG_HEAD, GRAPH_FORMAT_VERSION_V1) != OG_TRUE) {
+        return OG_ERROR;
     }
     (void)memset(row, 0, sizeof(*row));
     row->graph_id = graph_id;

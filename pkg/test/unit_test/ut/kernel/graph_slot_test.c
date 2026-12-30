@@ -49,6 +49,7 @@ static void test_format_and_lsb(void)
     identity.identity_version = 1;
     identity.identity_bytes = (uint8)sizeof(identity);
     identity.segment_kind = GRAPH_SEG_VERTEX;
+    identity.page_generation = 1;
     expect_true("layout", graph_layout_vertex_page(GRAPH_PAGE_SIZE_8K, 48, GRAPH_VERTEX_ITL_CAPACITY, &layout) ==
         OG_SUCCESS);
     expect_true("slots 164", layout.slots_per_page == 164);
@@ -72,6 +73,10 @@ static void test_two_tx_undo(void)
     uint16 second = 0;
 
     memset(&identity, 0, sizeof(identity));
+    identity.identity_version = 1;
+    identity.identity_bytes = (uint8)sizeof(identity);
+    identity.segment_kind = GRAPH_SEG_VERTEX;
+    identity.page_generation = 1;
     memset(before, 0, sizeof(before));
     expect_true("format", graph_slot_format(page, GRAPH_PAGE_SIZE_8K, 48, GRAPH_VERTEX_ITL_CAPACITY, &identity) ==
         OG_SUCCESS);
@@ -94,6 +99,10 @@ static void test_full_and_wrap(void)
     uint16 i;
 
     memset(&identity, 0, sizeof(identity));
+    identity.identity_version = 1;
+    identity.identity_bytes = (uint8)sizeof(identity);
+    identity.segment_kind = GRAPH_SEG_VERTEX;
+    identity.page_generation = 1;
     memset(before, 0, sizeof(before));
     expect_true("format", graph_slot_format(page, GRAPH_PAGE_SIZE_8K, 48, GRAPH_VERTEX_ITL_CAPACITY, &identity) ==
         OG_SUCCESS);

@@ -80,6 +80,8 @@ static graph_page_identity_t test_identity(void)
     memset(&identity, 0, sizeof(identity));
     identity.identity_version = GRAPH_IDENTITY_VERSION_V1;
     identity.identity_bytes = GRAPH_IDENTITY_BYTES_V1;
+    identity.segment_kind = GRAPH_SEG_ADJ_DIRECTORY;
+    identity.page_generation = 1;
     return identity;
 }
 

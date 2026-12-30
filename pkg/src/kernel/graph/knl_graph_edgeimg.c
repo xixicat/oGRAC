@@ -1,4 +1,5 @@
 #include "knl_graph_edgeimg.h"
+#include "knl_graph_compat.h"
 
 #include <string.h>
 
@@ -74,6 +75,7 @@ status_t graph_edge_format(uint8 *page, uint32 page_size, uint32 edge_type_id, u
         slot_size = 40;
     }
     if (page == NULL || identity == NULL ||
+        graph_compat_require_write(GRAPH_PAGE_TYPE_EDGE, identity) != OG_SUCCESS ||
         graph_layout_edge_page(page_size, slot_size, GRAPH_EDGE_ITL_CAPACITY, &layout) != OG_SUCCESS) {
         return OG_ERROR;
     }

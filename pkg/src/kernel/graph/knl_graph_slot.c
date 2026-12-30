@@ -23,6 +23,7 @@
  * -------------------------------------------------------------------------
  */
 #include "knl_graph_slot.h"
+#include "knl_graph_compat.h"
 
 #include <string.h>
 
@@ -105,6 +106,7 @@ status_t graph_slot_format(uint8 *page, uint32 page_size, uint16 slot_size, uint
     graph_page_identity_t *stored = NULL;
 
     if (page == NULL || identity == NULL ||
+        graph_compat_require_write(GRAPH_PAGE_TYPE_VERTEX, identity) != OG_SUCCESS ||
         graph_layout_vertex_page(page_size, slot_size, itl_capacity, &layout) != OG_SUCCESS) {
         return OG_ERROR;
     }

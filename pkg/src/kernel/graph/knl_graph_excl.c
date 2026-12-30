@@ -1,6 +1,7 @@
 #include "knl_graph_excl.h"
 
 #include "knl_graph_layout.h"
+#include "knl_graph_compat.h"
 #include "knl_graph_inline.h"
 #include "knl_graph_slot.h"
 
@@ -156,6 +157,7 @@ status_t graph_excl_format(uint8 *page, uint32 page_size, graph_vid_t owner, uin
 
     if (identity == NULL || owner == 0 || directory_version == 0 ||
         (direction != GRAPH_ADJ_DIR_OUT && direction != GRAPH_ADJ_DIR_IN) ||
+        graph_compat_require_write(GRAPH_PAGE_TYPE_ADJ_DIR, identity) != OG_SUCCESS ||
         graph_excl_header(page, page_size) == NULL) {
         return OG_ERROR;
     }
@@ -193,6 +195,7 @@ status_t graph_data_format_ex(uint8 *page, uint32 page_size, graph_vid_t owner, 
 
     if (identity == NULL || owner == 0 || edge_type == 0 || directory_version == 0 ||
         (direction != GRAPH_ADJ_DIR_OUT && direction != GRAPH_ADJ_DIR_IN) ||
+        graph_compat_require_write(GRAPH_PAGE_TYPE_ADJ_DATA, identity) != OG_SUCCESS ||
         graph_data_header(page, page_size) == NULL || !graph_entry_size_ok(entry_size)) {
         return OG_ERROR;
     }

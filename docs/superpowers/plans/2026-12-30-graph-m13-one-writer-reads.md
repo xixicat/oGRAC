@@ -138,4 +138,6 @@
 
 尚未验收。双节点结果出来之前，这里不写通过。
 
-按后续要求，M13 进行中的源码、计划和 `graph_cluster_test.c` 可以先提交。提交不表示双节点验收通过。`pkg/test/unit_test/ut/kernel/` 下未跟踪的 `knl_graph_*.c/h` 是内核源码副本，CMake 使用的是 `pkg/src/kernel/graph/`，这些副本不提交。
+按后续要求，M13 进行中的源码、计划和 `graph_cluster_test.c` 已提交为 `da64e8f780fba8e0291c3090ef9e03ee6b99efcc`。提交不表示双节点验收通过。
+
+双节点验收仍未做。现库 `cluster.ini` 的 `CLUSTER_SIZE` 是 1，`DV_INSTANCE` 只有 instance 0 为 OPEN，redo 只有 instance 0 的 `redo01.dat`–`redo03.dat`。CMS `cms node -list` 只有 node0 `127.0.0.1:14587`。`CMS_PORT[1]` 与 node0 同为 14587，节点 0 只监听互联端口 1601。仓库里的双节点脚本 `CI/script/cluster_test.sh` 会 `cms gcc -reset` 并重建库，这会毁掉现有数据并需要停 CMS。在不改现网集群成员、不给现库增加第二实例 redo 的前提下，拉不起第二个数据库节点。这两步会改变现有单节点库的集群形态。按不毁掉现有数据、不杀 CMS 的限制，双节点验收停在这里。

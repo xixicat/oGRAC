@@ -1,5 +1,6 @@
 #include "knl_graph_packed.h"
 #include "knl_graph_layout.h"
+#include "knl_graph_compat.h"
 
 #include <string.h>
 
@@ -90,6 +91,7 @@ status_t graph_shared_format(uint8 *page, uint32 page_size, uint8 direction, con
     graph_page_identity_t *stored = NULL;
 
     if (identity == NULL || (direction != GRAPH_ADJ_DIR_OUT && direction != GRAPH_ADJ_DIR_IN) ||
+        graph_compat_require_write(GRAPH_PAGE_TYPE_ADJ_DIR, identity) != OG_SUCCESS ||
         graph_shared_header(page, page_size) == NULL) {
         return OG_ERROR;
     }

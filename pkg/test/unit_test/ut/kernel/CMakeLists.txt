@@ -53,7 +53,9 @@ set_target_properties(knl_graph_layout_test PROPERTIES
 
 add_executable(knl_graph_extent_test
     ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/kernel/graph_extent_test.c
-    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_extent.c)
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_extent.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_compat.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c)
 target_include_directories(knl_graph_extent_test PRIVATE
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
     ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check
@@ -66,7 +68,8 @@ set_target_properties(knl_graph_extent_test PROPERTIES
 add_executable(knl_graph_slot_test
     ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/kernel/graph_slot_test.c
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_slot.c
-    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c)
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_compat.c)
 target_include_directories(knl_graph_slot_test PRIVATE
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
     ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check
@@ -82,7 +85,8 @@ add_executable(knl_graph_edge_test
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_packed.c
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_adj.c
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_id.c
-    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c)
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_compat.c)
 target_include_directories(knl_graph_edge_test PRIVATE
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
     ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check
@@ -98,7 +102,8 @@ add_executable(knl_graph_excl_test
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_packed.c
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_freedir.c
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_id.c
-    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c)
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_compat.c)
 target_include_directories(knl_graph_excl_test PRIVATE
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
     ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check
@@ -142,11 +147,39 @@ set_target_properties(knl_graph_inline_test PROPERTIES
     LINKER_LANGUAGE "C"
     RUNTIME_OUTPUT_DIRECTORY ${OGRACDB_BIN})
 
+add_executable(knl_graph_page_check_test
+    ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/kernel/graph_page_check_test.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_compat.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c)
+target_include_directories(knl_graph_page_check_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
+    ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check
+    ${CMAKE_SOURCE_DIR}/pkg/src/common
+    ${CMAKE_SOURCE_DIR}/platform/huawei_security/include)
+set_target_properties(knl_graph_page_check_test PROPERTIES
+    LINKER_LANGUAGE "C"
+    RUNTIME_OUTPUT_DIRECTORY ${OGRACDB_BIN})
+
+add_executable(knl_graph_compat_test
+    ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/kernel/graph_compat_test.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_compat.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c)
+target_include_directories(knl_graph_compat_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
+    ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check
+    ${CMAKE_SOURCE_DIR}/pkg/src/common
+    ${CMAKE_SOURCE_DIR}/platform/huawei_security/include)
+set_target_properties(knl_graph_compat_test PROPERTIES
+    LINKER_LANGUAGE "C"
+    RUNTIME_OUTPUT_DIRECTORY ${OGRACDB_BIN})
+
 add_executable(knl_graph_cluster_test
     ${CMAKE_SOURCE_DIR}/pkg/test/unit_test/ut/kernel/graph_cluster_test.c
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_cluster.c
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_extent.c
-    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_id.c)
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_id.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_compat.c
+    ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph/knl_graph_layout.c)
 target_include_directories(knl_graph_cluster_test PRIVATE
     ${CMAKE_SOURCE_DIR}/pkg/src/kernel/graph
     ${CMAKE_SOURCE_DIR}/pkg/src/upgrade_check

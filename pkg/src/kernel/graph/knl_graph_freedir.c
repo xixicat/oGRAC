@@ -1,4 +1,6 @@
 #include "knl_graph_freedir.h"
+#include "knl_graph_compat.h"
+#include "knl_graph_layout.h"
 
 #include <string.h>
 
@@ -83,7 +85,8 @@ status_t graph_free_index_format(uint8 *page, uint32 page_size, uint32 graph_id,
     uint32 room;
 
     header = graph_free_header(page, page_size);
-    if (header == NULL || page_size <= GRAPH_PAGE_TAIL_SIZE + graph_free_payload(page_size)) {
+    if (header == NULL || page_size <= GRAPH_PAGE_TAIL_SIZE + graph_free_payload(page_size) ||
+        graph_compat_format_writable(GRAPH_PAGE_TYPE_FREE_DIR, GRAPH_FORMAT_VERSION_V1) != OG_TRUE) {
         return OG_ERROR;
     }
     memset(page, 0, page_size);
@@ -107,7 +110,8 @@ status_t graph_free_stack_format(uint8 *page, uint32 page_size, uint32 graph_id,
     uint32 room;
 
     header = graph_free_header(page, page_size);
-    if (header == NULL) {
+    if (header == NULL ||
+        graph_compat_format_writable(GRAPH_PAGE_TYPE_FREE_DIR, GRAPH_FORMAT_VERSION_V1) != OG_TRUE) {
         return OG_ERROR;
     }
     memset(page, 0, page_size);

@@ -2,6 +2,8 @@ include_directories(
 	"${OGRACDB_SRC}/cluster"
 	"${OGRACDB_SRC}/rc"
         "${OGRACDB_SRC}/cms/interface"
+        "${OGRACDB_SRC}/kernel/graph"
+        "${OGRACDB_SRC}/upgrade_check"
 )
 
 #### ogbox ####
