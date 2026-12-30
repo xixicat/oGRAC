@@ -93,6 +93,7 @@ typedef struct st_graph_segment_catalog {
 typedef struct st_graph_mapping_guard {
     uint32 owner;
     uint8 busy;
+    uint16 share_count;
 } graph_mapping_guard_t;
 
 status_t graph_extent_level_coverage(uint8 level, uint64 *coverage);
@@ -114,6 +115,8 @@ status_t graph_segment_alloc_logical_page(graph_segment_head_t *head, uint8 segm
 
 status_t graph_mapping_guard_enter(graph_mapping_guard_t *guard, uint32 owner);
 status_t graph_mapping_guard_leave(graph_mapping_guard_t *guard, uint32 owner);
+status_t graph_mapping_guard_enter_s(graph_mapping_guard_t *guard, uint32 owner);
+status_t graph_mapping_guard_leave_s(graph_mapping_guard_t *guard, uint32 owner);
 
 #ifdef __cplusplus
 }

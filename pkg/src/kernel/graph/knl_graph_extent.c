@@ -691,7 +691,7 @@ status_t graph_segment_alloc_logical_page(graph_segment_head_t *head, uint8 segm
 
 status_t graph_mapping_guard_enter(graph_mapping_guard_t *guard, uint32 owner)
 {
-    if (guard == NULL || guard->busy) {
+    if (guard == NULL || guard->busy || guard->share_count != 0) {
         return OG_ERROR;
     }
     guard->busy = 1;
@@ -706,5 +706,25 @@ status_t graph_mapping_guard_leave(graph_mapping_guard_t *guard, uint32 owner)
     }
     guard->busy = 0;
     guard->owner = 0;
+    return OG_SUCCESS;
+}
+
+status_t graph_mapping_guard_enter_s(graph_mapping_guard_t *guard, uint32 owner)
+{
+    if (guard == NULL || guard->busy || guard->share_count == 0xFFFFu) {
+        return OG_ERROR;
+    }
+    (void)owner;
+    guard->share_count++;
+    return OG_SUCCESS;
+}
+
+status_t graph_mapping_guard_leave_s(graph_mapping_guard_t *guard, uint32 owner)
+{
+    if (guard == NULL || guard->share_count == 0) {
+        return OG_ERROR;
+    }
+    (void)owner;
+    guard->share_count--;
     return OG_SUCCESS;
 }

@@ -74,6 +74,7 @@ typedef struct st_msg_owner_req {
 typedef enum en_cr_type {
     CR_TYPE_HEAP,
     CR_TYPE_BTREE,
+    CR_TYPE_GRAPH,
 } cr_type_t;
 
 typedef struct st_msg_pcr_request {

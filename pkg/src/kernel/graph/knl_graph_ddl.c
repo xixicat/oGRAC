@@ -41,6 +41,8 @@
 #include "ddl_defs.h"
 #include "xact_defs.h"
 #include "dtc_dls.h"
+#include "knl_graph_route.h"
+#include "knl_graph_cluster.h"
 #include <string.h>
 
 static void graph_lock_catalog(knl_session_t *session)
@@ -929,6 +931,11 @@ status_t knl_create_graph(knl_handle_t handle, graph_ddl_def_t *def)
     uint32 space_id = 0;
 
     OG_RETURN_IFERR(graph_dc_open(session));
+    if (!graph_write_allowed(0, session->kernel->id)) {
+        graph_dc_close(session);
+        OG_THROW_ERROR(ERR_OPERATIONS_NOT_SUPPORT, "graph write on non-writer instance");
+        return OG_ERROR;
+    }
     OG_RETURN_IFERR(graph_reject_clauses(def));
     if (def->eid_layout != GRAPH_EID_LAYOUT_V1) {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "EID_LAYOUT");
@@ -993,6 +1000,7 @@ status_t knl_create_vertex_type(knl_handle_t handle, graph_ddl_def_t *def)
     OG_RETURN_IFERR(graph_dc_open(session));
     OG_RETURN_IFERR(graph_reject_clauses(def));
     OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     OG_RETURN_IFERR(graph_make_table_name(table_name, sizeof(table_name), "GVT", graph.graph_id, 0));
 
     graph_lock_catalog(session);
@@ -1100,6 +1108,7 @@ status_t knl_create_label(knl_handle_t handle, graph_ddl_def_t *def)
     OG_RETURN_IFERR(graph_dc_open(session));
     OG_RETURN_IFERR(graph_reject_clauses(def));
     OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     OG_RETURN_IFERR(graph_dc_find_vertex_type(session, graph.graph_id, def->src_name, OG_FALSE, &found, &vertex));
     if (!found) {
         graph_dc_close(session);
@@ -1165,6 +1174,7 @@ status_t knl_create_edge_type(knl_handle_t handle, graph_ddl_def_t *def)
     OG_RETURN_IFERR(graph_dc_open(session));
     OG_RETURN_IFERR(graph_reject_clauses(def));
     OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     OG_RETURN_IFERR(graph_dc_find_vertex_type(session, graph.graph_id, def->src_name, OG_FALSE, &found, &src));
     if (!found) {
         graph_dc_close(session);
@@ -1255,6 +1265,7 @@ status_t knl_drop_graph(knl_handle_t handle, graph_ddl_def_t *def)
 
     OG_RETURN_IFERR(graph_dc_open(session));
     OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     OG_RETURN_IFERR(graph_dc_graph_has_child(session, SYS_GRAPH_VERTEX_TYPE_ID, graph.graph_id, OG_TRUE,
         SYS_GRAPH_VERTEX_TYPE_COL_STATUS, &found));
     if (!found) {
@@ -1309,6 +1320,7 @@ status_t knl_drop_vertex_type(knl_handle_t handle, graph_ddl_def_t *def)
 
     OG_RETURN_IFERR(graph_dc_open(session));
     OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     OG_RETURN_IFERR(graph_dc_find_vertex_type(session, graph.graph_id, def->object_name, OG_FALSE, &found, &vertex));
     if (!found) {
         graph_dc_close(session);
@@ -1352,6 +1364,7 @@ status_t knl_drop_label(knl_handle_t handle, graph_ddl_def_t *def)
 
     OG_RETURN_IFERR(graph_dc_open(session));
     OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     OG_RETURN_IFERR(graph_dc_find_label(session, graph.graph_id, def->object_name, OG_FALSE, &found, &label));
     if (!found) {
         graph_dc_close(session);
@@ -1386,6 +1399,7 @@ status_t knl_drop_edge_type(knl_handle_t handle, graph_ddl_def_t *def)
 
     OG_RETURN_IFERR(graph_dc_open(session));
     OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     OG_RETURN_IFERR(graph_dc_find_edge_types(session, graph.graph_id, def->object_name, OG_FALSE, edges,
         GRAPH_EDGE_TYPE_CAP, &edge_count));
     if (def->has_from_to) {
@@ -1465,6 +1479,7 @@ status_t knl_alter_edge_type(knl_handle_t handle, graph_ddl_def_t *def)
     }
     OG_RETURN_IFERR(graph_dc_open(session));
     OG_RETURN_IFERR(graph_require_graph(session, def->graph_name, &graph));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     OG_RETURN_IFERR(graph_dc_find_edge_types(session, graph.graph_id, def->object_name, OG_FALSE, edges,
         GRAPH_EDGE_TYPE_CAP, &edge_count));
     if (edge_count == 0) {

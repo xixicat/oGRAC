@@ -92,6 +92,7 @@ typedef struct st_graph_label_ref {
 
 status_t graph_dc_open(knl_handle_t session);
 void graph_dc_close(knl_handle_t session);
+status_t graph_dc_reload_table(knl_handle_t session, uint32 table_id);
 status_t graph_dc_find_graph(knl_handle_t session, const char *name, bool32 include_dropped, bool32 *found,
     graph_ref_t *ref);
 status_t graph_dc_find_vertex_type(knl_handle_t session, uint32 graph_id, const char *name, bool32 include_dropped,

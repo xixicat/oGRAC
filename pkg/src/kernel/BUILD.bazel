@@ -48,6 +48,8 @@ cc_library (
         "graph/knl_graph_edge.c",
         "graph/knl_graph_vertex.c",
         "graph/knl_graph_expand.c",
+        "graph/knl_graph_cluster.c",
+        "graph/knl_graph_route.c",
         "buffer/pcr_pool.c",
         "catalog/dc_dump.c",
         "catalog/dc_log.c",

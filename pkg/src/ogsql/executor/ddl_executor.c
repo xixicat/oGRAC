@@ -38,6 +38,7 @@
 #endif /* DB_DEBUG_VERSION */
 #include "ddl_executor.h"
 #include "knl_graph_ddl.h"
+#include "knl_graph_route.h"
 #include "knl_graph_vertex.h"
 #include "cypher_exec.h"
 #include "knl_graph_dc.h"
@@ -1253,6 +1254,17 @@ status_t sql_execute_ddl(sql_stmt_t *ogsql_stmt)
     }
     if (status == OG_SUCCESS) {
         (void)do_commit(ogsql_stmt->session);
+        if (ogsql_stmt->context->type == OGSQL_TYPE_CREATE_GRAPH ||
+            ogsql_stmt->context->type == OGSQL_TYPE_CREATE_VERTEX_TYPE ||
+            ogsql_stmt->context->type == OGSQL_TYPE_CREATE_GRAPH_LABEL ||
+            ogsql_stmt->context->type == OGSQL_TYPE_CREATE_EDGE_TYPE ||
+            ogsql_stmt->context->type == OGSQL_TYPE_DROP_GRAPH ||
+            ogsql_stmt->context->type == OGSQL_TYPE_DROP_VERTEX_TYPE ||
+            ogsql_stmt->context->type == OGSQL_TYPE_DROP_GRAPH_LABEL ||
+            ogsql_stmt->context->type == OGSQL_TYPE_DROP_EDGE_TYPE ||
+            ogsql_stmt->context->type == OGSQL_TYPE_ALTER_EDGE_TYPE) {
+            graph_dc_invalidate_catalog(session);
+        }
     } else {
         do_rollback(ogsql_stmt->session, NULL);
     }

@@ -30,6 +30,7 @@
 #include "knl_dc.h"
 #include "knl_session.h"
 #include "knl_context.h"
+#include "knl_interface.h"
 #include "cm_row.h"
 #include "cm_error.h"
 #include "dml_defs.h"
@@ -39,12 +40,31 @@
 
 typedef status_t (*graph_row_fn)(knl_cursor_t *cursor, void *ctx, bool32 *done);
 
+status_t graph_dc_reload_table(knl_handle_t handle, uint32 table_id)
+{
+    knl_session_t *session = (knl_session_t *)handle;
+    knl_dictionary_t dc;
+
+    if (knl_open_dc_by_id(session, 0, table_id, &dc, OG_FALSE) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
+    knl_close_dc(&dc);
+    return OG_SUCCESS;
+}
+
 static bool32 graph_catalog_ready(knl_session_t *session, uint32 table_id)
 {
     dc_user_t *user = session->kernel->dc_ctx.users[0];
     dc_entry_t *entry = NULL;
 
     if (user == NULL) {
+        return OG_FALSE;
+    }
+    entry = dc_get_entry(user, table_id);
+    if (entry == NULL || !entry->ready) {
+        return OG_FALSE;
+    }
+    if (entry->entity == NULL && graph_dc_reload_table(session, table_id) != OG_SUCCESS) {
         return OG_FALSE;
     }
     entry = dc_get_entry(user, table_id);
@@ -111,7 +131,14 @@ static status_t graph_for_each_row(knl_session_t *session, uint32 table_id, bool
 status_t graph_dc_open(knl_handle_t handle)
 {
     knl_session_t *session = (knl_session_t *)handle;
+    uint32 table_id;
 
+    for (table_id = SYS_GRAPH_ID; table_id <= SYS_GRAPH_INDEX_ID; table_id++) {
+        if (graph_dc_reload_table(session, table_id) != OG_SUCCESS) {
+            OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "table", "SYS_GRAPH");
+            return OG_ERROR;
+        }
+    }
     if (!graph_catalog_ready(session, SYS_GRAPH_ID)) {
         OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "table", "SYS_GRAPH");
         return OG_ERROR;

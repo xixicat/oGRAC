@@ -28,6 +28,7 @@
 #include "knl_graph_reclaim.h"
 
 #include "knl_graph_segment_internal.h"
+#include "knl_graph_route.h"
 #include "knl_graph_redo.h"
 #include "knl_graph_slot.h"
 #include "knl_graph_dc.h"
@@ -999,11 +1000,16 @@ static status_t graph_page_full(graph_disk_seg_t *seg, uint32 logical, int *full
     return OG_SUCCESS;
 }
 
-static status_t graph_write_itl(knl_session_t *session, uint8 *page, uint32 page_size, uint8 itl_id)
+static status_t graph_write_itl(knl_session_t *session, uint8 *page, uint32 page_size, page_id_t physical, uint8 itl_id)
 {
     graph_vertex_page_header_t *header = graph_slot_header(page, page_size);
     pcr_itl_t *itl = NULL;
-    undo_page_info_t *undo_page = UNDO_GET_PAGE_INFO(session, OG_TRUE);
+    pcr_itl_t before_itl;
+    undo_rowid_t undo_rid;
+    undo_data_t undo;
+    undo_graph_update_t head;
+    uint8 undo_buf[sizeof(undo_graph_update_t) + sizeof(pcr_itl_t)];
+    uint8 before_count;
     uint32 at;
 
     if (header == NULL || itl_id >= header->itl_capacity) {
@@ -1014,8 +1020,32 @@ static status_t graph_write_itl(knl_session_t *session, uint8 *page, uint32 page
         return OG_ERROR;
     }
     itl = (pcr_itl_t *)(page + at);
+    before_itl = *itl;
+    before_count = header->itl_count;
+    undo_rid = UNDO_GET_PAGE_INFO(session, OG_TRUE)->undo_rid;
+    head.offset = (uint16)at;
+    head.size = (uint16)sizeof(before_itl);
+    (void)memcpy(undo_buf, &head, sizeof(head));
+    (void)memcpy(undo_buf + sizeof(head), &before_itl, sizeof(before_itl));
+    (void)memset(&undo, 0, sizeof(undo));
+    undo.type = UNDO_GRAPH_UPDATE_BYTES;
+    undo.size = (uint32)sizeof(head) + sizeof(before_itl);
+    undo.data = (char *)undo_buf;
+    undo.ssn = session->rm->ssn;
+    SET_ROWID_PAGE(&undo.rowid, physical);
+    undo_write(session, &undo, OG_TRUE, OG_FALSE);
+    if (before_count <= itl_id) {
+        uint8 count_buf[sizeof(undo_graph_update_t) + 1];
+        head.offset = (uint16)((uint8 *)&header->itl_count - page);
+        head.size = 1;
+        (void)memcpy(count_buf, &head, sizeof(head));
+        count_buf[sizeof(head)] = before_count;
+        undo.size = (uint32)sizeof(head) + 1;
+        undo.data = (char *)count_buf;
+        undo_write(session, &undo, OG_TRUE, OG_FALSE);
+    }
     *itl = g_init_pcr_itl;
-    tx_init_pcr_itl(session, itl, &undo_page->undo_rid, session->rm->xid, session->rm->ssn);
+    tx_init_pcr_itl(session, itl, &undo_rid, session->rm->xid, session->rm->ssn);
     if (header->itl_count <= itl_id) {
         header->itl_count = (uint8)(itl_id + 1);
     }
@@ -1137,14 +1167,14 @@ status_t graph_vertex_prepare_itl(knl_handle_t handle, page_id_t physical, uint8
     if (session->rm->txn == NULL && tx_begin(session) != OG_SUCCESS) {
         return OG_ERROR;
     }
-    if (undo_prepare(session, 64, OG_TRUE, OG_FALSE) != OG_SUCCESS) {
+    if (undo_multi_prepare(session, 2, 64 + (uint32)sizeof(pcr_itl_t), OG_TRUE, OG_FALSE) != OG_SUCCESS) {
         return OG_ERROR;
     }
     log_atomic_op_begin(session);
     buf_enter_page(session, physical, LATCH_MODE_X, ENTER_PAGE_NORMAL);
     if (CURR_PAGE(session) == NULL || ((page_head_t *)CURR_PAGE(session))->type != PAGE_TYPE_GRAPH_VERTEX ||
         graph_choose_itl(session, (uint8 *)CURR_PAGE(session), page_size, physical, itl_id) != OG_SUCCESS ||
-        graph_write_itl(session, (uint8 *)CURR_PAGE(session), page_size, *itl_id) != OG_SUCCESS) {
+        graph_write_itl(session, (uint8 *)CURR_PAGE(session), page_size, physical, *itl_id) != OG_SUCCESS) {
         buf_leave_page(session, OG_FALSE);
         log_atomic_op_end(session);
         return OG_ERROR;
@@ -1187,7 +1217,8 @@ static status_t graph_alloc_logged(graph_disk_seg_t *seg, uint32 logical, uint32
         return OG_ERROR;
     }
     /* undo_prepare allocates an undo page in its own atomic op when the current page is full. */
-    if (undo_prepare(session, (uint32)sizeof(undo_head) + 128, OG_TRUE, OG_FALSE) != OG_SUCCESS) {
+    if (undo_multi_prepare(session, 3, (uint32)sizeof(undo_head) + 128 + (uint32)sizeof(pcr_itl_t), OG_TRUE,
+            OG_FALSE) != OG_SUCCESS) {
         return OG_ERROR;
     }
     log_atomic_op_begin(session);
@@ -1231,8 +1262,10 @@ static status_t graph_alloc_logged(graph_disk_seg_t *seg, uint32 logical, uint32
     undo.ssn = session->rm->ssn;
     SET_ROWID_PAGE(&undo.rowid, *physical);
     undo.rowid.slot = *slot_id;
-    undo_write(session, &undo, OG_TRUE, OG_FALSE);
-    status = graph_write_itl(session, (uint8 *)CURR_PAGE(session), page_size, itl_id);
+    status = graph_write_itl(session, (uint8 *)CURR_PAGE(session), page_size, *physical, itl_id);
+    if (status == OG_SUCCESS) {
+        undo_write(session, &undo, OG_TRUE, OG_FALSE);
+    }
     if (status != OG_SUCCESS) {
         cm_pop(session->stack);
         buf_leave_page(session, OG_TRUE);
@@ -1459,8 +1492,8 @@ static status_t graph_read_user_prop(knl_session_t *session, const char *schema,
         knl_close_dc(&dc);
         return OG_ERROR;
     }
-    cursor->isolevel = ISOLATION_CURR_COMMITTED;
-    cursor->query_scn = DB_CURR_SCN(session);
+    cursor->isolevel = ISOLATION_READ_COMMITTED;
+    cursor->query_scn = session->query_scn;
     cursor->ssn = (session->rm == NULL) ? 1 : session->rm->ssn + 1;
     if (knl_fetch_by_rowid(session, cursor, &found) != OG_SUCCESS) {
         knl_close_cursor(session, cursor);
@@ -1519,6 +1552,14 @@ status_t graph_get_vertex(knl_handle_t handle, const char *graph_name, graph_vid
     if (graph_decode_vid(vid, &fields) != OG_SUCCESS) {
         return OG_SUCCESS;
     }
+    {
+        graph_ref_t graph;
+        bool32 found = OG_FALSE;
+        if (graph_dc_find_graph(session, graph_name, OG_FALSE, &found, &graph) == OG_SUCCESS && found &&
+            graph_require_readable(session, graph.graph_id, fields.virtual_partition_id) != OG_SUCCESS) {
+            return OG_ERROR;
+        }
+    }
     ret = memset_sp(&def, sizeof(def), 0, sizeof(def));
     knl_securec_check(ret);
     graph_copy_name(def.graph_name, GRAPH_NAME_LEN, graph_name);
@@ -1563,43 +1604,53 @@ status_t graph_get_vertex(knl_handle_t handle, const char *graph_name, graph_vid
     if (query_scn == 0) {
         knl_set_session_scn(session, OG_INVALID_ID64);
         query_scn = session->query_scn;
-    }
-    buf_enter_page(session, physical, LATCH_MODE_S, ENTER_PAGE_NORMAL);
-    header = graph_slot_header((uint8 *)CURR_PAGE(session), page_size);
-    slot = (graph_vertex_slot_0_t *)graph_slot_bytes((uint8 *)CURR_PAGE(session), page_size, view->slot_id);
-    if (header == NULL || slot == NULL) {
-        buf_leave_page(session, OG_FALSE);
-        return OG_SUCCESS;
-    }
-    view->free_hint = header->free_hint;
-    view->used_slots = header->used_slots;
-    view->slots_per_page = header->slots_per_page;
-    view->label_set_id = slot->meta.label_set_id;
-    view->generation = slot->meta.generation;
-    if ((slot->meta.flags & GRAPH_VERTEX_FLAG_ALLOCATED) == 0 || slot->meta.label_set_id == 0 ||
-        slot->meta.generation != fields.generation ||
-        (slot->meta.itl_id >= header->itl_capacity && slot->meta.itl_id != GRAPH_ITL_DETACHED)) {
-        buf_leave_page(session, OG_FALSE);
-        return OG_SUCCESS;
-    }
-    if ((slot->meta.flags & GRAPH_VERTEX_FLAG_DELETED) != 0) {
-        buf_leave_page(session, OG_FALSE);
-        return OG_SUCCESS;
-    }
-    if (slot->meta.itl_id == GRAPH_ITL_DETACHED) {
-        view->visible = 1;
     } else {
-        itl = (pcr_itl_t *)((uint8 *)CURR_PAGE(session) + header->itl_offset +
-            (uint32)slot->meta.itl_id * sizeof(pcr_itl_t));
-        view->visible = graph_itl_visible(session, itl, query_scn);
+        knl_set_session_scn(session, query_scn);
     }
-    if ((slot->meta.flags & GRAPH_VERTEX_FLAG_HAS_PROPERTY_ROW) != 0) {
-        view->has_prop = 1;
-        view->prop_file = (uint16)slot->property_rowid.file;
-        view->prop_page = (uint32)slot->property_rowid.page;
-        view->prop_slot = (uint16)slot->property_rowid.slot;
+    {
+        uint8 *image;
+        CM_SAVE_STACK(session->stack);
+        image = (uint8 *)cm_push(session->stack, page_size);
+        if (image == NULL || graph_read_cr_image(session, physical, query_scn, image, PAGE_TYPE_GRAPH_VERTEX) !=
+            OG_SUCCESS) {
+            CM_RESTORE_STACK(session->stack);
+            return OG_SUCCESS;
+        }
+        header = graph_slot_header(image, page_size);
+        slot = (graph_vertex_slot_0_t *)graph_slot_bytes(image, page_size, view->slot_id);
+        if (header == NULL || slot == NULL) {
+            CM_RESTORE_STACK(session->stack);
+            return OG_SUCCESS;
+        }
+        view->free_hint = header->free_hint;
+        view->used_slots = header->used_slots;
+        view->slots_per_page = header->slots_per_page;
+        view->label_set_id = slot->meta.label_set_id;
+        view->generation = slot->meta.generation;
+        if ((slot->meta.flags & GRAPH_VERTEX_FLAG_ALLOCATED) == 0 || slot->meta.label_set_id == 0 ||
+            slot->meta.generation != fields.generation ||
+            (slot->meta.itl_id >= header->itl_capacity && slot->meta.itl_id != GRAPH_ITL_DETACHED)) {
+            CM_RESTORE_STACK(session->stack);
+            return OG_SUCCESS;
+        }
+        if ((slot->meta.flags & GRAPH_VERTEX_FLAG_DELETED) != 0) {
+            CM_RESTORE_STACK(session->stack);
+            return OG_SUCCESS;
+        }
+        if (slot->meta.itl_id == GRAPH_ITL_DETACHED) {
+            view->visible = 1;
+        } else {
+            itl = (pcr_itl_t *)(image + header->itl_offset + (uint32)slot->meta.itl_id * sizeof(pcr_itl_t));
+            view->visible = graph_itl_visible(session, itl, query_scn);
+        }
+        if ((slot->meta.flags & GRAPH_VERTEX_FLAG_HAS_PROPERTY_ROW) != 0) {
+            view->has_prop = 1;
+            view->prop_file = (uint16)slot->property_rowid.file;
+            view->prop_page = (uint32)slot->property_rowid.page;
+            view->prop_slot = (uint16)slot->property_rowid.slot;
+        }
+        CM_RESTORE_STACK(session->stack);
     }
-    buf_leave_page(session, OG_FALSE);
     (void)return_prop;
     (void)def;
     return OG_SUCCESS;
@@ -1796,6 +1847,7 @@ status_t graph_create_vertex(knl_handle_t handle, graph_ddl_def_t *def, graph_vi
     OG_RETURN_IFERR(graph_pick_external(def));
     OG_RETURN_IFERR(graph_resolve_create_labels(session, def));
     OG_RETURN_IFERR(graph_load_meta(session, def, &graph, &type_ref, &label));
+    OG_RETURN_IFERR(graph_require_writer(session, graph.graph_id));
     partition = graph_hash_text(def->external_id) % graph.virtual_partitions;
     def->map_partition = partition;
     def->map_kind = GRAPH_SEG_VERTEX;
@@ -2239,8 +2291,8 @@ status_t graph_query_vertex_prop(knl_handle_t handle, const char *schema, uint32
         knl_close_dc(&dc);
         return OG_ERROR;
     }
-    cursor->isolevel = ISOLATION_CURR_COMMITTED;
-    cursor->query_scn = query_scn == 0 ? DB_CURR_SCN(session) : query_scn;
+    cursor->isolevel = ISOLATION_READ_COMMITTED;
+    cursor->query_scn = query_scn == 0 ? session->query_scn : query_scn;
     cursor->ssn = (session->rm == NULL) ? 1 : session->rm->ssn + 1;
     if (knl_fetch_by_rowid(session, cursor, &found) != OG_SUCCESS) {
         knl_close_cursor(session, cursor);
@@ -2495,6 +2547,7 @@ status_t graph_delete_vertex(knl_handle_t handle, graph_ddl_def_t *def, int deta
         return OG_ERROR;
     }
     vid = (graph_vid_t)strtoull(def->src_key, NULL, 10);
+    OG_RETURN_IFERR(graph_require_writer_name(session, def->graph_name));
     OG_RETURN_IFERR(graph_get_vertex(session, def->graph_name, vid, 0, NULL, &view));
     if (!view.visible) {
         OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "graph vertex", def->src_key);
@@ -2831,6 +2884,7 @@ status_t graph_update_vertex_label(knl_handle_t handle, graph_ddl_def_t *def, in
     int present = 0;
 
     vid = (graph_vid_t)strtoull(def->src_key, NULL, 10);
+    OG_RETURN_IFERR(graph_require_writer_name(session, def->graph_name));
     OG_RETURN_IFERR(graph_dc_open(session));
     if (graph_dc_find_graph(session, def->graph_name, OG_FALSE, &found, &graph) != OG_SUCCESS || !found ||
         graph_dc_find_label(session, graph.graph_id, def->object_name, OG_FALSE, &label_found, &label) != OG_SUCCESS) {
@@ -2948,6 +3002,11 @@ status_t graph_update_vertex_prop(knl_handle_t handle, graph_ddl_def_t *def)
     uint16 n = 0;
     uint32 i;
 
+    if (def == NULL || def->graph_name[0] == '\0') {
+        OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph vertex set");
+        return OG_ERROR;
+    }
+    OG_RETURN_IFERR(graph_require_writer_name(session, def->graph_name));
     vid = (graph_vid_t)strtoull(def->src_key, NULL, 10);
     OG_RETURN_IFERR(graph_get_vertex(session, def->graph_name, vid, 0, NULL, &view));
     if (!view.visible || !view.has_prop || def->prop_count == 0) {

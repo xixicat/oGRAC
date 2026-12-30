@@ -43,6 +43,7 @@
 #include "dtc_reform.h"
 #include "dtc_smon.h"
 #include "dtc_rbp_rt_aly.h"
+#include "knl_graph_route.h"
 #include "cm_io_record.h"
 #include "tms_monitor.h"
 #define DTC_BUFFER_POOL_NUM      (4)
@@ -354,6 +355,12 @@ static status_t dtc_register_proc(void)
                                              OG_FALSE, "send page info ack"));
     knl_securec_check(dtc_register_proc_func(MES_CMD_BROADCAST_INVALIDATE_DC, dtc_process_broadcast_data, OG_TRUE,
                                              "broadcast invalidate dc"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_GRAPH_EXTENT_INVAL, graph_process_extent_inval, OG_TRUE,
+                                             "graph extent invalidate"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_GRAPH_FRONTIER, graph_process_frontier, OG_TRUE,
+                                             "graph frontier"));
+    knl_securec_check(dtc_register_proc_func(MES_CMD_GRAPH_FRONTIER_ACK, mes_process_msg_ack, OG_FALSE,
+                                             "graph frontier ack"));
     knl_securec_check(
         dtc_register_proc_func(MES_CMD_RECOVERY_LOCK_RES, drc_process_recovery_lock_res, OG_TRUE, "send page info"));
     knl_securec_check(dtc_register_proc_func(MES_CMD_RECOVERY_LOCK_RES_ACK, drc_process_remaster_recovery_task_ack,

@@ -38,6 +38,7 @@
 #include "dtc_tran.h"
 #include "dtc_dc.h"
 #include "dtc_buffer.h"
+#include "knl_graph_route.h"
 #include "dtc_recovery.h"
 #include "dtc_trace.h"
 #include "dtc_ckpt.h"
@@ -2581,6 +2582,28 @@ static status_t dcs_btree_construct_cr_page(knl_session_t *session, msg_pcr_requ
     }
 }
 
+static status_t dcs_graph_construct_cr_page(knl_session_t *session, msg_pcr_request_t *request)
+{
+    uint8 *cr_page = NULL;
+    cr_cursor_t cr_cursor;
+
+    cr_page = (uint8 *)cm_push(session->stack, DEFAULT_PAGE_SIZE(session));
+    if (cr_page == NULL) {
+        return OG_ERROR;
+    }
+    if (graph_make_cr_image(session, request->page_id, request->query_scn, cr_page) != OG_SUCCESS) {
+        cm_pop(session->stack);
+        return OG_ERROR;
+    }
+    (void)memset(&cr_cursor, 0, sizeof(cr_cursor));
+    if (dcs_send_pcr_ack(session, request, (char *)cr_page, &cr_cursor) != OG_SUCCESS) {
+        cm_pop(session->stack);
+        return OG_ERROR;
+    }
+    cm_pop(session->stack);
+    return OG_SUCCESS;
+}
+
 static inline void dcs_handle_pcr_request(knl_session_t *session, mes_message_t *msg)
 {
     if (sizeof(msg_pcr_request_t) > msg->head->size) {
@@ -2606,6 +2629,16 @@ static inline void dcs_handle_pcr_request(knl_session_t *session, mes_message_t 
             return;
         }
         if (dcs_btree_construct_cr_page(session, request) != OG_SUCCESS) {
+            mes_send_error_msg(msg->head);
+        }
+    } else if (request->cr_type == CR_TYPE_GRAPH) {
+        if (sizeof(msg_pcr_request_t) != msg->head->size &&
+            sizeof(msg_pcr_request_t) + DEFAULT_PAGE_SIZE(session) != msg->head->size) {
+            OG_LOG_RUN_ERR("dcs handle graph pcr req is invalid, msg size %u.", msg->head->size);
+            mes_send_error_msg(msg->head);
+            return;
+        }
+        if (dcs_graph_construct_cr_page(session, request) != OG_SUCCESS) {
             mes_send_error_msg(msg->head);
         }
     } else {
@@ -3102,6 +3135,10 @@ static inline void dcs_handle_pcr_req_master(knl_session_t *session, mes_message
             if (dcs_process_heap_pcr_construct(session, request, &local_route) != OG_SUCCESS) {
                 mes_send_error_msg(msg->head);
             }
+        } else if (request->cr_type == CR_TYPE_GRAPH) {
+            if (dcs_graph_construct_cr_page(session, request) != OG_SUCCESS) {
+                mes_send_error_msg(msg->head);
+            }
         } else {
             OG_THROW_ERROR(ERR_CAPABILITY_NOT_SUPPORT);
             mes_send_error_msg(msg->head);
@@ -3153,6 +3190,10 @@ void dcs_process_pcr_req_owner(void *sess, mes_message_t *msg)
 
     if (request->cr_type == CR_TYPE_HEAP) {
         if (dcs_process_heap_pcr_construct(session, request, &local_route) != OG_SUCCESS) {
+            mes_send_error_msg(msg->head);
+        }
+    } else if (request->cr_type == CR_TYPE_GRAPH) {
+        if (dcs_graph_construct_cr_page(session, request) != OG_SUCCESS) {
             mes_send_error_msg(msg->head);
         }
     } else {

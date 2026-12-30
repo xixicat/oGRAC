@@ -42,6 +42,9 @@
 #include "cm_log.h"
 #include "dml_defs.h"
 #include "dtc_dls.h"
+#include "knl_graph_route.h"
+#include "knl_graph_cluster.h"
+#include "knl_graph_dc.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -64,8 +67,6 @@ typedef struct st_graph_extent_page_body {
 #pragma pack()
 
 typedef char graph_extent_body_fits[(sizeof(graph_extent_page_body_t) + sizeof(rd_graph_format_page_t) < 8192) ? 1 : -1];
-
-static graph_mapping_guard_t g_graph_guard;
 
 uint16 graph_extent_page_count(const graph_disk_seg_t *seg)
 {
@@ -508,7 +509,8 @@ static status_t graph_publish_root(graph_disk_seg_t *seg, page_id_t root_page)
         OG_SUCCESS) {
         return OG_ERROR;
     }
-    if (graph_mapping_guard_enter(&g_graph_guard, seg->session->id) != OG_SUCCESS) {
+    if (graph_map_guard_enter_x(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind,
+            seg->logical_extent) != OG_SUCCESS) {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph mapping guard");
         return OG_ERROR;
     }
@@ -518,7 +520,8 @@ static status_t graph_publish_root(graph_disk_seg_t *seg, page_id_t root_page)
     if (page->type != PAGE_TYPE_GRAPH_SEG_HEAD) {
         buf_leave_page(seg->session, OG_FALSE);
         log_atomic_op_end(seg->session);
-        (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+        graph_map_guard_leave_x(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind,
+            seg->logical_extent);
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph segment page");
         return OG_ERROR;
     }
@@ -537,7 +540,8 @@ static status_t graph_publish_root(graph_disk_seg_t *seg, page_id_t root_page)
     if ((uint64)head->allocated_page_count + seg->data_count > 0xFFFFFFFFULL) {
         buf_leave_page(seg->session, OG_FALSE);
         log_atomic_op_end(seg->session);
-        (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+        graph_map_guard_leave_x(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind,
+            seg->logical_extent);
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "allocated page count");
         return OG_ERROR;
     }
@@ -553,7 +557,9 @@ static status_t graph_publish_root(graph_disk_seg_t *seg, page_id_t root_page)
     log_put(seg->session, RD_GRAPH_EXTENT_PUBLISH, &redo, sizeof(redo), LOG_ENTRY_FLAG_NONE);
     buf_leave_page(seg->session, OG_TRUE);
     log_atomic_op_end(seg->session);
-    (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+    graph_map_guard_leave_x(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind,
+        seg->logical_extent);
+    graph_extent_cache_broadcast(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind);
     seg->root_level = root_body.header.level;
     OG_LOG_RUN_INF("GRAPH_EXTENT logical=%u file=%u page=%u count=%u level=%u", seg->logical_extent,
         (uint32)seg->data_first.file, seg->data_first.page, (uint32)seg->data_count, (uint32)seg->root_level);
@@ -655,6 +661,9 @@ static status_t graph_lookup_graph(knl_session_t *session, graph_ddl_def_t *def,
     bool32 found = OG_FALSE;
     uint32 partitions = 0;
 
+    if (graph_dc_reload_table(session, SYS_GRAPH_ID) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
     CM_SAVE_STACK(session->stack);
     cursor = knl_push_cursor(session);
     knl_open_sys_cursor(session, cursor, CURSOR_ACTION_SELECT, SYS_GRAPH_ID, OG_INVALID_ID32);
@@ -702,6 +711,9 @@ static status_t graph_find_segment(knl_session_t *session, graph_disk_seg_t *seg
     knl_cursor_t *cursor = NULL;
 
     *found = OG_FALSE;
+    if (graph_dc_reload_table(session, SYS_GRAPH_SEGMENT_ID) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
     CM_SAVE_STACK(session->stack);
     cursor = knl_push_cursor(session);
     knl_open_sys_cursor(session, cursor, CURSOR_ACTION_SELECT, SYS_GRAPH_SEGMENT_ID, OG_INVALID_ID32);
@@ -734,6 +746,9 @@ static status_t graph_insert_segment(knl_session_t *session, graph_disk_seg_t *s
     row_assist_t ra;
     status_t status;
 
+    if (graph_dc_reload_table(session, SYS_GRAPH_SEGMENT_ID) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
     CM_SAVE_STACK(session->stack);
     cursor = knl_push_cursor(session);
     knl_open_sys_cursor(session, cursor, CURSOR_ACTION_INSERT, SYS_GRAPH_SEGMENT_ID, OG_INVALID_ID32);
@@ -859,6 +874,9 @@ status_t knl_graph_write_extent(knl_handle_t handle, graph_ddl_def_t *def)
     if (graph_open_segment((knl_session_t *)handle, def, &seg, OG_TRUE) != OG_SUCCESS) {
         return OG_ERROR;
     }
+    if (graph_require_writer((knl_session_t *)handle, seg.graph_id) != OG_SUCCESS) {
+        return OG_ERROR;
+    }
     return graph_bind_extent(&seg);
 }
 
@@ -892,20 +910,47 @@ status_t graph_resolve_page(graph_disk_seg_t *seg, uint32 logical_page, page_id_
     }
     ref = head_body.head.extent_map_root;
     graph_unpack_page(ref.physical_page_id, &node);
-    if (graph_mapping_guard_enter(&g_graph_guard, seg->session->id) != OG_SUCCESS) {
+    if (graph_map_guard_enter_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no) !=
+        OG_SUCCESS) {
         OG_THROW_ERROR(ERR_INVALID_PARAMETER, "graph mapping guard");
         return OG_ERROR;
+    }
+    {
+        graph_extent_cache_entry_t cached;
+        if (graph_extent_cache_lookup(seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no, &cached) &&
+            page_offset < cached.page_count) {
+            page_id_t got;
+            graph_page_identity_t identity;
+            page_head_t *page;
+            errno_t ret;
+            got.file = cached.file;
+            got.page = cached.page + page_offset;
+            got.aligned = 0;
+            buf_enter_page(seg->session, got, LATCH_MODE_S, ENTER_PAGE_NORMAL);
+            page = (page_head_t *)CURR_PAGE(seg->session);
+            ret = memcpy_sp(&identity, sizeof(identity), (char *)page + PAGE_HEAD_SIZE, sizeof(identity));
+            knl_securec_check(ret);
+            if (identity.mapping_epoch == cached.extent_epoch && identity.logical_page_no == logical_page) {
+                buf_leave_page(seg->session, OG_FALSE);
+                *physical = got;
+                *level = 0;
+                graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
+                return OG_SUCCESS;
+            }
+            buf_leave_page(seg->session, OG_FALSE);
+            graph_extent_cache_invalidate(seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
+        }
     }
     for (;;) {
         graph_extent_page_body_t body;
         uint16 slot = 0;
         if (graph_read_bytes(seg->session, node, PAGE_TYPE_GRAPH_EXTENT_MAP, &body, sizeof(body)) != OG_SUCCESS) {
-            (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+            graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
             return OG_ERROR;
         }
         if (body.identity.page_generation != ref.page_generation || body.identity.mapping_epoch != ref.ref_epoch ||
             body.header.flags != 0) {
-            (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+            graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
             return OG_EAGAIN;
         }
         if (!saw_root) {
@@ -913,7 +958,7 @@ status_t graph_resolve_page(graph_disk_seg_t *seg, uint32 logical_page, page_id_
             saw_root = 1;
         }
         if (graph_slot_of(extent_no, body.header.base_logical_extent_no, body.header.level, &slot) != OG_SUCCESS) {
-            (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+            graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
             OG_LOG_RUN_INF("GRAPH_RESOLVE miss logical=%u", logical_page);
             OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "logical page", "extent entry");
             return OG_ERROR;
@@ -926,16 +971,31 @@ status_t graph_resolve_page(graph_disk_seg_t *seg, uint32 logical_page, page_id_
             graph_unpack_page(entry.physical_first_page, &first);
             if (graph_extent_entry_accept(&entry, page_offset, head_body.head.logical_extent_pages,
                 graph_file_pages(seg->session, first.file), &got) != OG_SUCCESS) {
-                (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+                graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
                 OG_LOG_RUN_INF("GRAPH_RESOLVE miss logical=%u", logical_page);
                 OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "logical page", "extent entry");
                 return OG_ERROR;
             }
             *physical = got;
+            {
+                graph_extent_cache_entry_t stored;
+                stored.graph_id = seg->graph_id;
+                stored.virtual_partition_id = seg->virtual_partition_id;
+                stored.segment_kind = seg->kind;
+                stored.valid = 1;
+                stored.logical_extent_no = extent_no;
+                stored.mapping_version = entry.mapping_version;
+                stored.allocation_generation = entry.allocation_generation;
+                stored.page_count = entry.page_count;
+                stored.file = first.file;
+                stored.page = first.page;
+                stored.extent_epoch = entry.extent_epoch;
+                graph_extent_cache_store(&stored);
+            }
             break;
         }
         if (graph_ref_empty(&body.children[slot])) {
-            (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+            graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
             OG_LOG_RUN_INF("GRAPH_RESOLVE miss logical=%u", logical_page);
             OG_THROW_ERROR(ERR_OBJECT_NOT_EXISTS, "logical page", "extent entry");
             return OG_ERROR;
@@ -952,7 +1012,8 @@ status_t graph_resolve_page(graph_disk_seg_t *seg, uint32 logical_page, page_id_
         knl_securec_check(ret);
         if (identity.mapping_epoch != entry.extent_epoch || identity.logical_page_no != logical_page) {
             buf_leave_page(seg->session, OG_FALSE);
-            (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+            graph_extent_cache_invalidate(seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
+            graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
             return OG_EAGAIN;
         }
         buf_leave_page(seg->session, OG_FALSE);
@@ -964,28 +1025,29 @@ status_t graph_resolve_page(graph_disk_seg_t *seg, uint32 logical_page, page_id_
         graph_unpack_page(head_body.head.extent_map_root.physical_page_id, &leaf);
         for (;;) {
             if (graph_read_bytes(seg->session, leaf, PAGE_TYPE_GRAPH_EXTENT_MAP, &again, sizeof(again)) != OG_SUCCESS) {
-                (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+                graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
                 return OG_ERROR;
             }
             if (graph_slot_of(extent_no, again.header.base_logical_extent_no, again.header.level, &slot) != OG_SUCCESS) {
-                (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+                graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
                 return OG_ERROR;
             }
             if (again.header.level == 0) {
                 if (again.entries[slot].mapping_version != seen_version) {
-                    (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+                    graph_extent_cache_invalidate(seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
+                    graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
                     return OG_EAGAIN;
                 }
                 break;
             }
             if (graph_ref_empty(&again.children[slot])) {
-                (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+                graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
                 return OG_EAGAIN;
             }
             graph_unpack_page(again.children[slot].physical_page_id, &leaf);
         }
     }
-    (void)graph_mapping_guard_leave(&g_graph_guard, seg->session->id);
+                graph_map_guard_leave_s(seg->session, seg->graph_id, seg->virtual_partition_id, seg->kind, extent_no);
     return OG_SUCCESS;
 }
 

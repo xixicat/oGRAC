@@ -1,8 +1,17 @@
 #include "knl_graph_expand.h"
 #include "knl_graph_freedir.h"
+#include "knl_graph_route.h"
+#include "knl_graph_cluster.h"
+#include "knl_graph_id.h"
+#include "knl_graph_segment_internal.h"
 #include "knl_session.h"
+#include "knl_context.h"
+#include "knl_buffer.h"
+#include "knl_buffer_access.h"
 #include "cm_error.h"
+#include "dtc_drc.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -142,17 +151,159 @@ status_t graph_expand(knl_handle_t session, const graph_expand_req_t *req, graph
     frontier[0].vids[0] = req->start;
     for (hop = 1; hop <= max_hops; hop++) {
         uint32 next_count = 0;
+        knl_session_t *ks = (knl_session_t *)session;
+        graph_ref_t graph;
+        bool32 graph_found = OG_FALSE;
+        uint16 buckets[GRAPH_FRONTIER_CAP];
+        uint8 bucket_choice[GRAPH_FRONTIER_CAP];
+        uint32 bucket_n = 0;
+        uint32 b;
+
+        if (req->graph_name != NULL) {
+            (void)graph_dc_find_graph(session, req->graph_name, OG_FALSE, &graph_found, &graph);
+        }
+        for (i = 0; i < frontier_count; i++) {
+            graph_vid_fields_t fields;
+            uint32 seen = 0;
+            if (graph_decode_vid(frontier[i].vid, &fields) != OG_SUCCESS) {
+                continue;
+            }
+            for (b = 0; b < bucket_n; b++) {
+                if (buckets[b] == fields.virtual_partition_id) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen && bucket_n < GRAPH_FRONTIER_CAP) {
+                buckets[bucket_n] = fields.virtual_partition_id;
+                bucket_choice[bucket_n] = GRAPH_PREFETCH_PULL;
+                bucket_n++;
+            }
+        }
+        for (b = 0; b < bucket_n; b++) {
+            uint32 bucket_count = 0;
+            uint32 remote_pages = 0;
+            graph_placement_ref_t place;
+            bool32 place_found = OG_FALSE;
+            uint8 choice = GRAPH_PREFETCH_PULL;
+
+            for (i = 0; i < frontier_count; i++) {
+                graph_vid_fields_t fields;
+                if (graph_decode_vid(frontier[i].vid, &fields) == OG_SUCCESS &&
+                    fields.virtual_partition_id == buckets[b]) {
+                    bucket_count++;
+                }
+            }
+            if (graph_found) {
+                (void)graph_dc_find_placement(session, graph.graph_id, buckets[b], &place_found, &place);
+                if (place_found && place.state == GRAPH_STATUS_MIGRATING) {
+                    free(adj);
+                    free(frontier);
+                    free(next);
+                    OG_THROW_ERROR(ERR_OPERATIONS_NOT_SUPPORT, "graph placement migrating");
+                    return OG_ERROR;
+                }
+            }
+            if (place_found && DB_IS_CLUSTER(ks) && !graph_route_local(place.preferred_instance, ks->kernel->id)) {
+                for (i = 0; i < frontier_count; i++) {
+                    graph_vid_fields_t fields;
+                    graph_ddl_def_t def;
+                    graph_disk_seg_t seg;
+                    page_id_t physical;
+                    uint8 level = 0;
+                    uint8 owner = 0;
+                    drc_res_action_e action = 0;
+                    if (graph_decode_vid(frontier[i].vid, &fields) != OG_SUCCESS ||
+                        fields.virtual_partition_id != buckets[b]) {
+                        continue;
+                    }
+                    memset(&def, 0, sizeof(def));
+                    snprintf(def.graph_name, sizeof(def.graph_name), "%s", req->graph_name);
+                    def.map_partition = fields.virtual_partition_id;
+                    def.map_kind = GRAPH_SEG_VERTEX;
+                    if (graph_open_segment(ks, &def, &seg, OG_FALSE) == OG_SUCCESS &&
+                        graph_resolve_page(&seg, 0, &physical, &level) == OG_SUCCESS &&
+                        drc_get_page_owner_id(ks, physical, &owner, &action) == OG_SUCCESS &&
+                        owner != ks->kernel->id) {
+                        remote_pages++;
+                    }
+                }
+                if (graph_prefetch_choice(remote_pages, bucket_count, &choice) != 0) {
+                    choice = GRAPH_PREFETCH_PULL;
+                }
+                bucket_choice[b] = choice;
+                if (choice == GRAPH_PREFETCH_PULL) {
+                    for (i = 0; i < frontier_count && remote_pages <= GRAPH_PREFETCH_PAGE_MAX; i++) {
+                        graph_vid_fields_t fields;
+                        graph_ddl_def_t def;
+                        graph_disk_seg_t seg;
+                        page_id_t physical;
+                        uint8 level = 0;
+                        if (graph_decode_vid(frontier[i].vid, &fields) != OG_SUCCESS ||
+                            fields.virtual_partition_id != buckets[b]) {
+                            continue;
+                        }
+                        memset(&def, 0, sizeof(def));
+                        snprintf(def.graph_name, sizeof(def.graph_name), "%s", req->graph_name);
+                        def.map_partition = fields.virtual_partition_id;
+                        def.map_kind = GRAPH_SEG_VERTEX;
+                        if (graph_open_segment(ks, &def, &seg, OG_FALSE) == OG_SUCCESS &&
+                            graph_resolve_page(&seg, 0, &physical, &level) == OG_SUCCESS) {
+                            buf_enter_page(ks, physical, LATCH_MODE_S, ENTER_PAGE_TRY_PREFETCH);
+                            buf_leave_page(ks, OG_FALSE);
+                        }
+                    }
+                }
+            }
+        }
         for (i = 0; i < frontier_count; i++) {
             uint32 adj_count = 0;
             uint32 hit;
             uint8 dirs[2];
             uint32 dir_count = 0;
             uint32 d;
+            graph_vid_fields_t fields;
+            graph_placement_ref_t place;
+            bool32 place_found = OG_FALSE;
+            uint8 choice = GRAPH_PREFETCH_PULL;
+
+            if (graph_decode_vid(frontier[i].vid, &fields) == OG_SUCCESS && graph_found) {
+                (void)graph_dc_find_placement(session, graph.graph_id, fields.virtual_partition_id, &place_found,
+                    &place);
+                for (b = 0; b < bucket_n; b++) {
+                    if (buckets[b] == fields.virtual_partition_id) {
+                        choice = bucket_choice[b];
+                        break;
+                    }
+                }
+            }
 
             graph_fill_dirs(req->direction, dirs, &dir_count);
             for (d = 0; d < dir_count; d++) {
-                if (graph_neighbors(session, req, frontier[i].vid, dirs[d], adj, GRAPH_EXPAND_HIT_CAP, &adj_count) !=
-                    OG_SUCCESS) {
+                if (choice == GRAPH_PREFETCH_SHIP && place_found && DB_IS_CLUSTER(ks) &&
+                    !graph_route_local(place.preferred_instance, ks->kernel->id)) {
+                    uint32 t;
+                    uint32 type_count = req->edge_type_count == 0 ? 1 : req->edge_type_count;
+                    adj_count = 0;
+                    for (t = 0; t < type_count; t++) {
+                        uint32 got = 0;
+                        uint32 et = req->edge_type_count == 0 ? req->edge_type : req->edge_types[t];
+                        uint16 sl = req->edge_type_count == 0 ? req->schema_layout_id : req->schema_layout_ids[t];
+                        if (graph_ship_frontier(ks, (uint8)place.preferred_instance, req->graph_name, req->query_scn,
+                                dirs[d], et, sl, &frontier[i].vid, 1, adj + adj_count, GRAPH_EXPAND_HIT_CAP - adj_count,
+                                &got) != OG_SUCCESS) {
+                            free(adj);
+                            free(frontier);
+                            free(next);
+                            return OG_ERROR;
+                        }
+                        adj_count += got;
+                        if (adj_count >= GRAPH_EXPAND_HIT_CAP) {
+                            break;
+                        }
+                    }
+                } else if (graph_neighbors(session, req, frontier[i].vid, dirs[d], adj, GRAPH_EXPAND_HIT_CAP,
+                    &adj_count) != OG_SUCCESS) {
                     free(adj);
                     free(frontier);
                     free(next);
