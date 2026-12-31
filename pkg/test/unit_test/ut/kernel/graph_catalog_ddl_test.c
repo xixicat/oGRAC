@@ -87,15 +87,15 @@ static void check_ordinal(void)
     expect_status("null ordinal", graph_alloc_common_ordinal(0, OG_TRUE, NULL), OG_ERROR);
 }
 
-static void check_unsupported(void)
+static void check_clause_flags(void)
 {
     expect_status("no clause", graph_ddl_reject_unsupported(0), OG_SUCCESS);
     expect_status("inline", graph_ddl_reject_unsupported(GRAPH_DDL_INLINE_PROPERTIES), OG_SUCCESS);
     expect_status("sort", graph_ddl_reject_unsupported(GRAPH_DDL_SORT_BY), OG_SUCCESS);
-    expect_status("super node", graph_ddl_reject_unsupported(GRAPH_DDL_SUPER_NODE_POLICY), OG_ERROR);
+    expect_status("super node", graph_ddl_reject_unsupported(GRAPH_DDL_SUPER_NODE_POLICY), OG_SUCCESS);
     expect_status("all three",
         graph_ddl_reject_unsupported(GRAPH_DDL_INLINE_PROPERTIES | GRAPH_DDL_SORT_BY | GRAPH_DDL_SUPER_NODE_POLICY),
-        OG_ERROR);
+        OG_SUCCESS);
 }
 
 int main(void)
@@ -103,7 +103,7 @@ int main(void)
     check_partitions();
     check_inline_size();
     check_ordinal();
-    check_unsupported();
+    check_clause_flags();
     if (g_failures != 0) {
         printf("%d graph catalog ddl checks failed\n", g_failures);
         return 1;

@@ -23,6 +23,7 @@
  * -------------------------------------------------------------------------
  */
 #include "knl_graph_route.h"
+#include "knl_graph_excl.h"
 #include "knl_graph_dc.h"
 #include "knl_graph_ddl.h"
 #include "knl_graph_edge.h"
@@ -591,9 +592,29 @@ static void graph_page_itl_span(uint8 *image, uint32 page_size, page_type_t type
         *capacity = header->itl_capacity;
         return;
     }
-    if (type == PAGE_TYPE_GRAPH_ADJ_DIR || type == PAGE_TYPE_GRAPH_ADJ_DATA) {
-        *capacity = GRAPH_SHARED_ITL_CAPACITY;
-        *offset = (uint16)(page_size - GRAPH_PAGE_TAIL_SIZE - (uint32)GRAPH_SHARED_ITL_CAPACITY * sizeof(pcr_itl_t));
+    if (type == PAGE_TYPE_GRAPH_ADJ_DIR) {
+        graph_adj_dir_page_header_t *header = (graph_adj_dir_page_header_t *)(image + GRAPH_PAGE_HEAD_SIZE +
+            sizeof(graph_page_identity_t));
+        uint8 cap = header->itl_capacity;
+
+        if (cap == 0 || cap > GRAPH_SHARED_ITL_CAPACITY) {
+            cap = (header->flags & GRAPH_ADJ_F_SHARED) != 0 ? GRAPH_SHARED_ITL_CAPACITY : GRAPH_EXCL_ITL_CAPACITY;
+        }
+        *capacity = cap;
+        *offset = (uint16)(page_size - GRAPH_PAGE_TAIL_SIZE - (uint32)cap * sizeof(pcr_itl_t));
+        return;
+    }
+    if (type == PAGE_TYPE_GRAPH_ADJ_DATA) {
+        graph_adj_data_page_header_t *header = (graph_adj_data_page_header_t *)(image + GRAPH_PAGE_HEAD_SIZE +
+            sizeof(graph_page_identity_t));
+        uint8 cap = header->itl_capacity;
+
+        if (cap == 0 || cap > GRAPH_DATA_ITL_CAPACITY) {
+            cap = GRAPH_DATA_ITL_CAPACITY;
+        }
+        *capacity = cap;
+        *offset = (uint16)(page_size - GRAPH_PAGE_TAIL_SIZE - (uint32)cap * sizeof(pcr_itl_t));
+        return;
     }
 }
 
