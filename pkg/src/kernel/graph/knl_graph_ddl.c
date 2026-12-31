@@ -43,6 +43,7 @@
 #include "dtc_dls.h"
 #include "knl_graph_route.h"
 #include "knl_graph_cluster.h"
+#include "knl_log.h"
 #include <string.h>
 
 static void graph_lock_catalog(knl_session_t *session)
@@ -721,13 +722,23 @@ static status_t graph_create_property_table(knl_session_t *session, graph_ddl_de
         CM_RESTORE_STACK(session->stack);
         return OG_ERROR;
     }
+    log_add_lrep_ddl_begin(session);
     status = db_create_table(session, &table_def, &table, &referenced);
     unlock_tables_directly(session);
     dls_unlatch(session, ddl_latch, NULL);
     dls_unlatch(session, &user->user_latch, NULL);
+    if (status != OG_SUCCESS) {
+        CM_RESTORE_STACK(session->stack);
+        log_add_lrep_ddl_end(session);
+        knl_rollback(session, NULL);
+        return OG_ERROR;
+    }
+    status = knl_create_table_log_put(session, NULL, &table_def, &table);
+    log_add_lrep_ddl_end(session);
     CM_RESTORE_STACK(session->stack);
     if (status != OG_SUCCESS) {
         knl_rollback(session, NULL);
+        dc_free_broken_entry(session, table.desc.uid, table.desc.id);
         return OG_ERROR;
     }
     *property_oid = table.desc.id;

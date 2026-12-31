@@ -42,6 +42,8 @@
 #include "temp_defs.h"
 #include "alck_defs.h"
 
+struct st_table;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -694,6 +696,8 @@ status_t knl_check_index_conflicts(knl_handle_t session, uint64 conflicts);
 void knl_reset_index_conflicts(knl_handle_t session);
 void knl_set_logbuf_stack(knl_handle_t kernel, uint32 sid, char *plog_buf, cm_stack_t *stack);
 void knl_logic_log_put(knl_handle_t session, uint32 type, const void *data, uint32 size);
+status_t knl_create_table_log_put(knl_handle_t session, knl_handle_t stmt, knl_table_def_t *def,
+    struct st_table *table);
 status_t knl_tx_enabled(knl_handle_t session);
 status_t knl_check_disk_write_protect(knl_handle_t session);
 status_t knl_check_disk_write_protect_dml(knl_handle_t session, knl_cursor_t *cursor);

@@ -4910,8 +4910,9 @@ static status_t knl_lock_table_when_create(knl_session_t *session, knl_table_def
     return OG_SUCCESS;
 }
 
-static status_t knl_create_table_log_put(knl_session_t *se, knl_handle_t stmt, knl_table_def_t *def, table_t *table)
+status_t knl_create_table_log_put(knl_handle_t session, knl_handle_t stmt, knl_table_def_t *def, table_t *table)
 {
+    knl_session_t *se = (knl_session_t *)session;
     rd_create_table_t redo;
 
     redo.op_type = RD_CREATE_TABLE;

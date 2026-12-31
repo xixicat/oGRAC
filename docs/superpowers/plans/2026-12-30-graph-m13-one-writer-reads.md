@@ -136,7 +136,17 @@
 
 ## 验收记录
 
-尚未验收。双节点结果出来之前，这里不写通过。
+双节点验收已通过（2026-12-31）。在 `/home/pfa20rac/ograc_m13` 用独立目录起双节点集群（不动既有单节点库）：节点 0 监听 `127.0.0.1:1621`、互联端口 1701、CMS 14588；节点 1 监听 `127.0.0.2:1622`、互联端口 1702、CMS 14589，共享同一份数据文件路径。写节点为节点 0（`SYS_GRAPH_PLACEMENT` 的 `preferred_instance` 为 0）。
+
+- 写节点提交后读节点按语句 SCN 读到：节点 0 创建 `g_m13a`、写入点边并提交，节点 1 读到相同结果；节点 1 上的写入和 DDL 返回 `OG-00130`（`ERR_OPERATIONS_NOT_SUPPORT`）。
+- 长查询期间晋升和拆页快照一致：`g_m13s` 中 hub `1000` 初始 32 条 `KNOWS` 边、连接到 200 条 32 跳长链的起点 `5000`。读节点执行 `MATCH (a:Person {id: 5000})-[:KNOWS*1..32]->(x) RETURN count(*)`（约 4.2–6.7s）期间，写节点依次完成 33 条边晋升、再提交 300 条边并触发拆页；读节点返回旧快照 `6433`，写后新查询返回 `6734`。在最终二进制上用 `g_m13fix` 复验：节点 1 当前读到 hub 333 条邻接，`AS OF SCN` 旧快照读到 32 条；读节点单点 `AS OF SCN` 在旧快照下跨节点 PCR 返回旧邻接 `32`（当前 333）。
+- 写节点故障切换后数据完整：`kill -9` 节点 0 后节点 1 仍能读到 hub 333 条边及既有图；重启节点 0 后 `g_m13s`、`g_m13a` 数据完整，节点 0 新写入的点在节点 1 可读到。
+- M12 读查询在读节点执行与参考答案一致：`g_m12` 由节点 0 写入，节点 1 上 `snb_run --phase initial` 通过全部 33263 条 golden 检查。
+- 13 个既有图单元测试全部通过（`knl_graph_cluster_test` 等）。
+
+双节点验收中同时发现并修复了一处图 DDL 在线复制缺陷：`graph_create_property_table` 与 `graph_create_indexed_table` 直接调用 `db_create_table`，缺少普通建表路径的 `RD_CREATE_TABLE` 逻辑日志与 lrep DDL 边界；在另一节点在线时，写节点首次插入会因该节点未回放建表 DDL 而在 DC 回放中异常退出。已在上述两处补齐 `knl_create_table_log_put`（改为非静态并导出）及 `log_add_lrep_ddl_begin/end`。修复后两节点在线时新建 `g_m13fix`、建类型并首次插入，读节点日志出现 `start to replay create table GVT_5_1 / GET_5_1 / G_IDMAP_5 / G_LABEL_5`，节点保持运行并可读到写入数据。
+
+本轮工作区中的修复与计划更新尚未提交、尚未推送，也未开始 M14。
 
 按后续要求，M13 进行中的源码、计划和 `graph_cluster_test.c` 已提交为 `da64e8f780fba8e0291c3090ef9e03ee6b99efcc`。提交不表示双节点验收通过。
 
